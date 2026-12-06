@@ -209,7 +209,11 @@ fn context() -> Ctx {
         cpuset: read_trim("/proc/self/status")
             .lines()
             .find(|l| l.starts_with("Cpus_allowed_list:"))
-            .map(|l| l.trim_start_matches("Cpus_allowed_list:").trim().to_string())
+            .map(|l| {
+                l.trim_start_matches("Cpus_allowed_list:")
+                    .trim()
+                    .to_string()
+            })
             .unwrap_or_default(),
         ipc_ns: fs::read_link("/proc/self/ns/ipc")
             .map(|p| p.display().to_string())
