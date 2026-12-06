@@ -19,6 +19,11 @@ const TIMER_ABSTIME: i32 = 1;
 const SIGTERM: i32 = 15;
 const NS_PER_US: i64 = 1_000;
 const MAX_SAMPLES: u64 = 20_000_000;
+/// The kernel's own default `PR_SET_TIMERSLACK` value, and the ceiling we are
+/// willing to accept: a slack of a full second is a typo, not a measurement.
+const MAX_TIMER_SLACK_NS: u64 = 1_000_000_000;
+const PR_SET_TIMERSLACK: i32 = 29;
+const PR_GET_TIMERSLACK: i32 = 30;
 
 /// Set from a SIGTERM handler. watchtower or `docker stop` can end a run
 /// mid-flight, and the artifact has to classify itself rather than lie.
@@ -43,6 +48,78 @@ extern "C" {
     fn sched_getscheduler(pid: i32) -> i32;
     fn sched_getparam(pid: i32, param: *mut SchedParam) -> i32;
     fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+    /// The syscall takes `unsigned long` arguments, so `u64` is right on both
+    /// x86_64 and aarch64; the unused ones are passed as 0.
+    fn prctl(option: i32, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> i32;
+    fn __errno_location() -> *mut i32;
+}
+
+fn errno() -> i32 {
+    // Only called immediately after a failed libc/syscall call.
+    unsafe { *__errno_location() }
+}
+
+/// `PR_GET_TIMERSLACK` returns the slack in nanoseconds (never negative on
+/// success), or -1 with errno set on failure.
+fn get_timer_slack_ns() -> Result<u64, i32> {
+    let r = unsafe { prctl(PR_GET_TIMERSLACK, 0, 0, 0, 0) };
+    if r < 0 {
+        Err(errno())
+    } else {
+        Ok(r as u64)
+    }
+}
+
+/// Pinning the slack is what lets a probe opt out of the ~50 us late-firing
+/// `clock_nanosleep` that the default value allows; it must not fail silently.
+fn set_timer_slack_ns(ns: u64) -> Result<(), i32> {
+    let r = unsafe { prctl(PR_SET_TIMERSLACK, ns, 0, 0, 0) };
+    if r < 0 {
+        Err(errno())
+    } else {
+        Ok(())
+    }
+}
+
+/// The slack a run actually had, captured by reading it before and after.
+struct TimerSlack {
+    inherited_ns: u64,
+    effective_ns: u64,
+}
+
+/// Timer slack is a per-thread attribute. Read the inherited value
+/// unconditionally — it describes the environment and belongs in `run.json` —
+/// but only call `PR_SET_TIMERSLACK` when the operator asked for a value: an
+/// unset flag must leave the probe behaving exactly as it did before.
+fn apply_timer_slack(requested: Option<u64>) -> TimerSlack {
+    let inherited_ns = match get_timer_slack_ns() {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("error: prctl(PR_GET_TIMERSLACK) failed: {e}");
+            exit(1);
+        }
+    };
+    let effective_ns = match requested {
+        // Not asked to pin it: record what we inherited and change nothing.
+        None => inherited_ns,
+        Some(ns) => {
+            if let Err(e) = set_timer_slack_ns(ns) {
+                eprintln!("error: prctl(PR_SET_TIMERSLACK, {ns}) failed: {e}");
+                exit(1);
+            }
+            match get_timer_slack_ns() {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("error: prctl(PR_GET_TIMERSLACK) failed: {e}");
+                    exit(1);
+                }
+            }
+        }
+    };
+    TimerSlack {
+        inherited_ns,
+        effective_ns,
+    }
 }
 
 extern "C" fn on_term(_sig: i32) {
@@ -71,6 +148,8 @@ struct Args {
     rate_hz: u32,
     duration_s: u64,
     spin_us: i64,
+    /// `None` means the flag was absent: do not call `prctl` at all.
+    timer_slack_ns: Option<u64>,
     out: PathBuf,
     config_id: String,
     dry_run: bool,
@@ -81,9 +160,12 @@ replay-feed timing probe (spike)
 
 USAGE:
   replay-feed --rate-hz <hz> --duration-s <s> --out <dir> [--spin-us <us>]
-              [--config-id <id>]
+              [--timer-slack-ns <ns>] [--config-id <id>]
   replay-feed --dry-run        print parameters, measure nothing, exit 0
   replay-feed --help
+
+--timer-slack-ns pins the per-thread timer slack in nanoseconds (1..=1000000000).
+When omitted, the inherited kernel default is recorded and left untouched.
 
 The --dry-run form is what the generated Buildkite batch smoke gate runs; it
 must exit 0 without touching the filesystem.";
@@ -104,6 +186,7 @@ fn parse_args() -> Args {
         rate_hz: 1000,
         duration_s: 120,
         spin_us: 0,
+        timer_slack_ns: None,
         out: PathBuf::new(),
         config_id: "unknown".to_string(),
         dry_run: false,
@@ -132,6 +215,13 @@ fn parse_args() -> Args {
             "--spin-us" => match take(&mut i).parse::<i64>() {
                 Ok(v) if v >= 0 => a.spin_us = v,
                 _ => usage_err("--spin-us must be zero or positive"),
+            },
+            "--timer-slack-ns" => match take(&mut i).parse::<u64>() {
+                // 0 is not a valid explicit value here: it is the kernel's
+                // "restore the default" path, not a pin, so reject it with a
+                // usage error instead of letting the syscall fail at run time.
+                Ok(v) if (1..=MAX_TIMER_SLACK_NS).contains(&v) => a.timer_slack_ns = Some(v),
+                _ => usage_err("--timer-slack-ns must be between 1 and 1000000000"),
             },
             "--config-id" => a.config_id = take(&mut i),
             "--out" => {
@@ -249,9 +339,14 @@ fn write_run_json(
     status: &str,
     a: &Args,
     ctx: &Ctx,
+    slack: &TimerSlack,
     loadavg_end: &str,
 ) -> std::io::Result<()> {
     let period_ns = 1_000_000_000i64 / a.rate_hz as i64;
+    let requested = match a.timer_slack_ns {
+        Some(v) => v.to_string(),
+        None => "null".to_string(),
+    };
     let body = format!(
         "{{\n  \"status\": \"{status}\",\n  \"config_id\": \"{}\",\n  \
          \"started_unix\": {},\n  \"params\": {{ \"rate_hz\": {}, \
@@ -259,7 +354,9 @@ fn write_run_json(
          \"n_samples\": {} }},\n  \"image_digest\": \"{}\",\n  \
          \"kernel\": \"{}\",\n  \"hostname\": \"{}\",\n  \"governor\": \"{}\",\n  \
          \"cpuset\": \"{}\",\n  \"ipc_ns\": \"{}\",\n  \"sched_policy\": \"{}\",\n  \
-         \"sched_priority\": {},\n  \"loadavg_start\": \"{}\",\n  \
+         \"sched_priority\": {},\n  \"timer_slack_ns_requested\": {},\n  \
+         \"timer_slack_ns_inherited\": {},\n  \"timer_slack_ns_effective\": {},\n  \
+         \"loadavg_start\": \"{}\",\n  \
          \"loadavg_end\": \"{}\"\n}}\n",
         esc(&a.config_id),
         ctx.started_unix,
@@ -275,6 +372,9 @@ fn write_run_json(
         esc(&ctx.ipc_ns),
         esc(&ctx.sched_policy),
         ctx.sched_priority,
+        requested,
+        slack.inherited_ns,
+        slack.effective_ns,
         esc(&ctx.loadavg_start),
         esc(loadavg_end),
     );
@@ -386,6 +486,12 @@ fn main() {
         println!("  duration_s   {}", a.duration_s);
         println!("  period_ns    {period_ns}");
         println!("  spin_us      {}", a.spin_us);
+        println!(
+            "  timer_slack_ns {}",
+            a.timer_slack_ns
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "unset".to_string())
+        );
         println!("  n_samples    {n}");
         println!("  config_id    {}", a.config_id);
         println!("  out          {}", a.out.display());
@@ -399,8 +505,12 @@ fn main() {
     }
 
     unsafe { signal(SIGTERM, on_term) };
+    // Read-then-set happens before the first wake-up and before the first
+    // run.json write, so even the "running" artifact carries the effective
+    // slack. An absent flag leaves the inherited value in place.
+    let slack = apply_timer_slack(a.timer_slack_ns);
     let ctx = context();
-    if let Err(e) = write_run_json(&a.out, "running", &a, &ctx, "") {
+    if let Err(e) = write_run_json(&a.out, "running", &a, &ctx, &slack, "") {
         eprintln!("error: cannot write run.json: {e}");
         exit(1);
     }
@@ -431,7 +541,7 @@ fn main() {
 
     if lags.is_empty() {
         eprintln!("error: no samples collected ({status})");
-        let _ = write_run_json(&a.out, status, &a, &ctx, &loadavg_end);
+        let _ = write_run_json(&a.out, status, &a, &ctx, &slack, &loadavg_end);
         exit(1);
     }
 
@@ -440,7 +550,7 @@ fn main() {
         eprintln!("error: cannot write metrics.json: {e}");
         exit(1);
     }
-    if let Err(e) = write_run_json(&a.out, status, &a, &ctx, &loadavg_end) {
+    if let Err(e) = write_run_json(&a.out, status, &a, &ctx, &slack, &loadavg_end) {
         eprintln!("error: cannot finalise run.json: {e}");
         exit(1);
     }
@@ -497,6 +607,40 @@ mod tests {
         assert_eq!(s.max_consecutive_misses, 3);
         // (2_000_000 + 3_000_000 + 4_000_000) ns / 1000 = 9000 us
         assert_eq!(s.worst_consecutive_overshoot_us, 9000.0);
+    }
+
+    #[test]
+    fn timer_slack_round_trips_through_prctl() {
+        // Timer slack is a *per-thread* attribute and libtest runs each test on
+        // its own thread, so this does not leak into any other test. The test
+        // thread has its own inherited slack, which is not ours to assume, so
+        // read it before but assert only on the value read back after the set.
+        let before = get_timer_slack_ns().expect("PR_GET_TIMERSLACK should succeed");
+        set_timer_slack_ns(1_000).expect("PR_SET_TIMERSLACK should succeed");
+        assert_eq!(
+            get_timer_slack_ns().expect("PR_GET_TIMERSLACK should succeed"),
+            1_000
+        );
+        let _ = before;
+    }
+
+    #[test]
+    fn unset_flag_preserves_the_inherited_slack() {
+        // No magic 50000: the kernel default is expected but not controlled,
+        // so assert the relationship (nothing was imposed), not the number.
+        let inherited = get_timer_slack_ns().expect("PR_GET_TIMERSLACK should succeed");
+        let slack = apply_timer_slack(None);
+        assert_eq!(slack.inherited_ns, slack.effective_ns);
+        assert_eq!(
+            get_timer_slack_ns().expect("PR_GET_TIMERSLACK should succeed"),
+            inherited
+        );
+    }
+
+    #[test]
+    fn requested_slack_is_reported_as_effective() {
+        let slack = apply_timer_slack(Some(2_000));
+        assert_eq!(slack.effective_ns, 2_000);
     }
 
     #[test]
