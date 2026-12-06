@@ -12,7 +12,7 @@ steps:
   - label: ":shield: Secret scan (gitleaks, full history)"
     key: secret_scan_gitleaks
     agents:
-      queue: mac-studio-linux
+      queue: ryzen-linux
     command: |
       bash scripts/install-gitleaks.sh
       "$$HOME/.local/bin/gitleaks" git --redact --verbose .
@@ -20,14 +20,14 @@ steps:
   - label: ":hammer: Build and test (rust)"
     key: build
     agents:
-      queue: mac-studio-linux
+      queue: ryzen-linux
     plugins:
       - docker#v5.13.0:
           image: "rust:1-slim"
-          # The fleet is Apple silicon. Without this, docker resolves a
-          # multi-arch tag to linux/amd64 and runs the whole step emulated (with
-          # a warning, and native modules built for the wrong architecture).
-          platform: linux/arm64
+          # The fleet is x86_64. Without this, docker may resolve a multi-arch
+          # tag to linux/arm64 and run the whole step under QEMU (with a
+          # warning, and native modules built for the wrong architecture).
+          platform: linux/amd64
           workdir: /workdir
     commands:
       - rustup component add rustfmt clippy
@@ -41,7 +41,7 @@ steps:
     depends_on:
       - build
     agents:
-      queue: mac-studio-linux
+      queue: ryzen-linux
     env:
       SMOKE_IMAGE: replay-feed-smoke
     commands:
@@ -69,7 +69,7 @@ steps:
       - docker_batch_smoke
     if: build.branch == "main"
     agents:
-      queue: mac-studio-linux
+      queue: ryzen-linux
     env:
       IMAGE: ghcr.io/nickbrett1/replay-feed
       CACHE_REF: ghcr.io/nickbrett1/replay-feed:buildcache
