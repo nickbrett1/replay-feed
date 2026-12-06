@@ -323,7 +323,7 @@ fn summarise(lags: &[i64], period_ns: i64) -> Summary {
         } else {
             run_misses = 0;
         }
-        if lag > 0 {
+        if lag > period_ns {
             run_overshoot += lag;
             worst_overshoot = worst_overshoot.max(run_overshoot);
         } else {
@@ -459,5 +459,54 @@ fn main() {
     );
     if aborted {
         exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PERIOD_NS: i64 = 1_000_000;
+
+    #[test]
+    fn healthy_run_reports_no_overshoot_not_the_running_sum() {
+        // Regression: the accumulator used to reset only on a negative lag.
+        // Linux clock_nanosleep(TIMER_ABSTIME) effectively never wakes early,
+        // so the reset branch never ran and the field became the sum of every
+        // sample's lag (1000 * 100 ns = 100 us) rather than a streak maximum.
+        let lags = vec![100i64; 1000];
+        let s = summarise(&lags, PERIOD_NS);
+        // Under the miss-boundary reset every sample is in-period, so no
+        // streak can span more than zero late wake-ups.
+        assert_eq!(s.worst_consecutive_overshoot_us, 0.0);
+        assert_ne!(
+            s.worst_consecutive_overshoot_us, 100.0,
+            "must not be the pre-fix running sum"
+        );
+        assert_eq!(s.misses, 0);
+    }
+
+    #[test]
+    fn overshoot_is_the_sum_of_one_unbroken_miss_streak() {
+        // Three consecutive misses (2 ms, 3 ms, 4 ms) bracketed by in-period
+        // samples: the value must be the sum of just those three, and the
+        // in-period samples must break the streak.
+        let lags = [0i64, 0, 2_000_000, 3_000_000, 4_000_000, 0, 0];
+        let s = summarise(&lags, PERIOD_NS);
+        assert_eq!(s.misses, 3);
+        assert_eq!(s.max_consecutive_misses, 3);
+        // (2_000_000 + 3_000_000 + 4_000_000) ns / 1000 = 9000 us
+        assert_eq!(s.worst_consecutive_overshoot_us, 9000.0);
+    }
+
+    #[test]
+    fn empty_input_does_not_panic() {
+        let s = summarise(&[], PERIOD_NS);
+        assert_eq!(s.worst_consecutive_overshoot_us, 0.0);
+        assert_eq!(s.misses, 0);
+        assert_eq!(s.max_consecutive_misses, 0);
+        assert_eq!(s.negatives, 0);
+        assert_eq!(s.p50_us, 0.0);
+        assert_eq!(s.drift_us, 0.0);
     }
 }
