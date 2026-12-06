@@ -8,7 +8,8 @@
 //! registry checksum into Cargo.lock by hand. A handful of `extern "C"`
 //! declarations is cheaper, and it keeps the lockfile honest.
 
-use std::fs;
+use std::fs::{self, File};
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::exit;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,6 +23,9 @@ const MAX_SAMPLES: u64 = 20_000_000;
 /// The kernel's own default `PR_SET_TIMERSLACK` value, and the ceiling we are
 /// willing to accept: a slack of a full second is a typo, not a measurement.
 const MAX_TIMER_SLACK_NS: u64 = 1_000_000_000;
+/// Upper bound on `--stall-threshold-us` (about 106 days in ns) so the
+/// microsecond-to-nanosecond multiply stays inside `i64`.
+const MAX_STALL_THRESHOLD_US: u64 = (i64::MAX as u64) / NS_PER_US as u64;
 const PR_SET_TIMERSLACK: i32 = 29;
 const PR_GET_TIMERSLACK: i32 = 30;
 
@@ -122,6 +126,127 @@ fn apply_timer_slack(requested: Option<u64>) -> TimerSlack {
     }
 }
 
+/// Per-thread context-switch counters as reported by `/proc/self/status`.
+///
+/// `None` means the read or the parse failed for that key — it does not mean
+/// the thread made no switches. The probe never spawns threads, so the
+/// "self" thread IS the thread under measurement, which is exactly the
+/// granularity we want here: a preemption of the sleeping thread is invisible
+/// in the process-wide aggregate if any other thread were running.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+struct CtxtSwitches {
+    voluntary: Option<u64>,
+    nonvoluntary: Option<u64>,
+}
+
+/// Parse the two counters out of a `/proc/self/status` fragment. Pure, so the
+/// odd shapes (empty file, a container hiding a key, a truncated read) can be
+/// tested without touching `/proc`.
+fn parse_ctxt_switches(status: &str) -> CtxtSwitches {
+    let mut out = CtxtSwitches::default();
+    for line in status.lines() {
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        let slot = match key.trim() {
+            "voluntary_ctxt_switches" => &mut out.voluntary,
+            "nonvoluntary_ctxt_switches" => &mut out.nonvoluntary,
+            _ => continue,
+        };
+        // A malformed value leaves that key as None rather than defaulting to
+        // zero: "could not read it" and "it was zero" must not look alike.
+        *slot = value.trim().parse::<u64>().ok();
+    }
+    out
+}
+
+fn read_ctxt_switches() -> CtxtSwitches {
+    match fs::read_to_string("/proc/self/status") {
+        Ok(s) => parse_ctxt_switches(&s),
+        // Diagnostic only: a failed read must not turn a good measurement into
+        // a failed run, so it becomes nulls in the artifact.
+        Err(_) => CtxtSwitches::default(),
+    }
+}
+
+/// Post-loop minus pre-loop. A key becomes null if either endpoint is unknown
+/// or if the counter appears to have gone backwards (which would mean we are
+/// looking at something other than the same thread's monotonic counter).
+fn ctxt_switch_delta(start: CtxtSwitches, end: CtxtSwitches) -> CtxtSwitches {
+    let delta = |a: Option<u64>, b: Option<u64>| match (a, b) {
+        (Some(a), Some(b)) => b.checked_sub(a),
+        _ => None,
+    };
+    CtxtSwitches {
+        voluntary: delta(start.voluntary, end.voluntary),
+        nonvoluntary: delta(start.nonvoluntary, end.nonvoluntary),
+    }
+}
+
+fn json_opt_u64(v: Option<u64>) -> String {
+    v.map_or_else(|| "null".to_string(), |x| x.to_string())
+}
+
+/// `{ "voluntary": .., "nonvoluntary": .. }`, with per-key nulls. The outer
+/// `null` is only used by `run.json` before the loop has started.
+fn json_ctxt_switches(v: Option<CtxtSwitches>) -> String {
+    match v {
+        Some(c) => format!(
+            "{{ \"voluntary\": {}, \"nonvoluntary\": {} }}",
+            json_opt_u64(c.voluntary),
+            json_opt_u64(c.nonvoluntary)
+        ),
+        None => "null".to_string(),
+    }
+}
+
+/// Strictly greater: a lag exactly at the threshold is in budget, not an
+/// outlier. Documented here because "exceeds" has two plausible readings and
+/// the trace's sample count has to match the operator's.
+fn exceeds_threshold(lag_ns: i64, threshold_ns: i64) -> bool {
+    lag_ns > threshold_ns
+}
+
+/// Append-only CSV of the samples whose lag exceeded `--stall-threshold-us`.
+/// Deliberately boring: one header line, then `index,lag_ns,monotonic_ns`.
+struct StallTrace {
+    out: BufWriter<File>,
+    threshold_ns: i64,
+    /// Set after a write failure. The trace degrades to partial with a warning
+    /// on stderr; it never fails the run, because it is diagnostic.
+    broken: bool,
+}
+
+impl StallTrace {
+    fn create(path: &Path, threshold_ns: i64) -> std::io::Result<StallTrace> {
+        let mut out = BufWriter::new(File::create(path)?);
+        out.write_all(b"index,lag_ns,monotonic_ns\n")?;
+        Ok(StallTrace {
+            out,
+            threshold_ns,
+            broken: false,
+        })
+    }
+
+    /// `lag_ns` and `monotonic_ns` are values the loop already has, so an
+    /// untraced run pays nothing and a traced run adds no `clock_gettime`.
+    fn record(&mut self, index: usize, lag_ns: i64, monotonic_ns: i64) {
+        if self.broken || !exceeds_threshold(lag_ns, self.threshold_ns) {
+            return;
+        }
+        if let Err(e) = writeln!(self.out, "{index},{lag_ns},{monotonic_ns}") {
+            eprintln!("warning: stall trace write failed, tracing disabled: {e}");
+            self.broken = true;
+        }
+    }
+
+    fn finish(&mut self) {
+        if let Err(e) = self.out.flush() {
+            eprintln!("warning: cannot flush stall trace: {e}");
+        }
+    }
+}
+
 extern "C" fn on_term(_sig: i32) {
     TERM.store(true, Ordering::SeqCst);
 }
@@ -150,6 +275,10 @@ struct Args {
     spin_us: i64,
     /// `None` means the flag was absent: do not call `prctl` at all.
     timer_slack_ns: Option<u64>,
+    /// `None` means stall tracing is off and the run behaves exactly as it did
+    /// before the flag existed.
+    stall_threshold_us: Option<u64>,
+    stall_trace: Option<PathBuf>,
     out: PathBuf,
     config_id: String,
     dry_run: bool,
@@ -161,11 +290,17 @@ replay-feed timing probe (spike)
 USAGE:
   replay-feed --rate-hz <hz> --duration-s <s> --out <dir> [--spin-us <us>]
               [--timer-slack-ns <ns>] [--config-id <id>]
+              [--stall-threshold-us <us> --stall-trace <path>]
   replay-feed --dry-run        print parameters, measure nothing, exit 0
   replay-feed --help
 
 --timer-slack-ns pins the per-thread timer slack in nanoseconds (1..=1000000000).
 When omitted, the inherited kernel default is recorded and left untouched.
+
+--stall-threshold-us records every sample whose lag exceeds <us> (strictly
+greater) as one CSV line \"index,lag_ns,monotonic_ns\" in --stall-trace. Both
+flags are required together; when neither is given no trace file is written and
+the run is unchanged.
 
 The --dry-run form is what the generated Buildkite batch smoke gate runs; it
 must exit 0 without touching the filesystem.";
@@ -187,6 +322,8 @@ fn parse_args() -> Args {
         duration_s: 120,
         spin_us: 0,
         timer_slack_ns: None,
+        stall_threshold_us: None,
+        stall_trace: None,
         out: PathBuf::new(),
         config_id: "unknown".to_string(),
         dry_run: false,
@@ -223,6 +360,12 @@ fn parse_args() -> Args {
                 Ok(v) if (1..=MAX_TIMER_SLACK_NS).contains(&v) => a.timer_slack_ns = Some(v),
                 _ => usage_err("--timer-slack-ns must be between 1 and 1000000000"),
             },
+            "--stall-threshold-us" => match take(&mut i).parse::<u64>() {
+                // Cap so the ns conversion below cannot overflow an i64.
+                Ok(v) if v <= MAX_STALL_THRESHOLD_US => a.stall_threshold_us = Some(v),
+                _ => usage_err("--stall-threshold-us must be a non-negative integer (us)"),
+            },
+            "--stall-trace" => a.stall_trace = Some(PathBuf::from(take(&mut i))),
             "--config-id" => a.config_id = take(&mut i),
             "--out" => {
                 a.out = PathBuf::from(take(&mut i));
@@ -235,6 +378,14 @@ fn parse_args() -> Args {
 
     if !have_out && !a.dry_run {
         usage_err("--out is required (except with --dry-run)");
+    }
+
+    // Detecting stalls and then discarding them is a mistake, and so is naming
+    // a trace file that nothing will ever write. Reject both halves early.
+    match (a.stall_threshold_us, &a.stall_trace) {
+        (Some(_), None) => usage_err("--stall-threshold-us requires --stall-trace <path>"),
+        (None, Some(_)) => usage_err("--stall-trace requires --stall-threshold-us <us>"),
+        _ => {}
     }
 
     let period_ns = 1_000_000_000i64 / a.rate_hz as i64;
@@ -341,6 +492,7 @@ fn write_run_json(
     ctx: &Ctx,
     slack: &TimerSlack,
     loadavg_end: &str,
+    ctxt_start: Option<CtxtSwitches>,
 ) -> std::io::Result<()> {
     let period_ns = 1_000_000_000i64 / a.rate_hz as i64;
     let requested = match a.timer_slack_ns {
@@ -357,7 +509,8 @@ fn write_run_json(
          \"sched_priority\": {},\n  \"timer_slack_ns_requested\": {},\n  \
          \"timer_slack_ns_inherited\": {},\n  \"timer_slack_ns_effective\": {},\n  \
          \"loadavg_start\": \"{}\",\n  \
-         \"loadavg_end\": \"{}\"\n}}\n",
+         \"loadavg_end\": \"{}\",\n  \
+         \"ctxt_switches_start\": {}\n}}\n",
         esc(&a.config_id),
         ctx.started_unix,
         a.rate_hz,
@@ -377,6 +530,7 @@ fn write_run_json(
         slack.effective_ns,
         esc(&ctx.loadavg_start),
         esc(loadavg_end),
+        json_ctxt_switches(ctxt_start),
     );
     fs::write(dir.join("run.json"), body)
 }
@@ -446,14 +600,15 @@ fn summarise(lags: &[i64], period_ns: i64) -> Summary {
     }
 }
 
-fn write_metrics(dir: &Path, s: &Summary, a: &Args) -> std::io::Result<()> {
+fn write_metrics(dir: &Path, s: &Summary, a: &Args, ctxt: CtxtSwitches) -> std::io::Result<()> {
     let body = format!(
         "{{\n  \"config_id\": \"{}\",\n  \"params\": {{ \"rate_hz\": {}, \
          \"duration_s\": {}, \"spin_us\": {}, \"n_samples\": {} }},\n  \
          \"lag_us\": {{ \"min\": {:.3}, \"p50\": {:.3}, \"p99\": {:.3}, \
          \"p999\": {:.3}, \"max\": {:.3} }},\n  \"negative_lag_count\": {},\n  \
          \"drift_us\": {:.3},\n  \"misses\": {},\n  \"max_consecutive_misses\": {},\n  \
-         \"worst_consecutive_overshoot_us\": {:.3}\n}}\n",
+         \"worst_consecutive_overshoot_us\": {:.3},\n  \
+         \"ctxt_switches\": {}\n}}\n",
         esc(&a.config_id),
         a.rate_hz,
         a.duration_s,
@@ -469,6 +624,7 @@ fn write_metrics(dir: &Path, s: &Summary, a: &Args) -> std::io::Result<()> {
         s.misses,
         s.max_consecutive_misses,
         s.worst_consecutive_overshoot_us,
+        json_ctxt_switches(Some(ctxt)),
     );
     fs::write(dir.join("metrics.json"), body)
 }
@@ -492,6 +648,19 @@ fn main() {
                 .map(|v| v.to_string())
                 .unwrap_or_else(|| "unset".to_string())
         );
+        println!(
+            "  stall_threshold_us {}",
+            a.stall_threshold_us
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "unset".to_string())
+        );
+        println!(
+            "  stall_trace  {}",
+            a.stall_trace
+                .as_deref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "unset".to_string())
+        );
         println!("  n_samples    {n}");
         println!("  config_id    {}", a.config_id);
         println!("  out          {}", a.out.display());
@@ -504,17 +673,38 @@ fn main() {
         exit(1);
     }
 
+    // Open the trace before anything else so a bad path fails early, while
+    // there is still no artifact claiming a run happened.
+    let mut stall_trace = match (a.stall_threshold_us, a.stall_trace.as_deref()) {
+        (Some(us), Some(path)) => {
+            let threshold_ns = (us * NS_PER_US as u64) as i64;
+            match StallTrace::create(path, threshold_ns) {
+                Ok(t) => Some(t),
+                Err(e) => {
+                    eprintln!("error: cannot open stall trace {}: {e}", path.display());
+                    exit(1);
+                }
+            }
+        }
+        // parse_args already rejected mixed pairs; keep the match total.
+        _ => None,
+    };
+
     unsafe { signal(SIGTERM, on_term) };
     // Read-then-set happens before the first wake-up and before the first
     // run.json write, so even the "running" artifact carries the effective
     // slack. An absent flag leaves the inherited value in place.
     let slack = apply_timer_slack(a.timer_slack_ns);
     let ctx = context();
-    if let Err(e) = write_run_json(&a.out, "running", &a, &ctx, &slack, "") {
+    if let Err(e) = write_run_json(&a.out, "running", &a, &ctx, &slack, "", None) {
         eprintln!("error: cannot write run.json: {e}");
         exit(1);
     }
 
+    // Read as late as possible: everything between this read and the loop
+    // would otherwise be charged to the measured window. The "running"
+    // artifact reports null here on purpose — nothing has been measured yet.
+    let ctxt_start = read_ctxt_switches();
     let origin = now_ns();
     let mut lags: Vec<i64> = Vec::with_capacity(n);
     let mut aborted = false;
@@ -533,24 +723,59 @@ fn main() {
         } else {
             sleep_until(target);
         }
-        lags.push(now_ns() - target);
+        // One clock_gettime, bound to a name: the lag and the trace line must
+        // describe the same instant, and the untraced path must not pay for a
+        // second call.
+        let now = now_ns();
+        let lag = now - target;
+        lags.push(lag);
+        if let Some(t) = stall_trace.as_mut() {
+            t.record(i, lag, now);
+        }
     }
 
+    // First thing after the loop, before any filesystem work, so the delta is
+    // the loop and not the artifact writing.
+    let ctxt_end = read_ctxt_switches();
+    if let Some(t) = stall_trace.as_mut() {
+        t.finish();
+    }
     let loadavg_end = read_trim("/proc/loadavg");
     let status = if aborted { "aborted" } else { "complete" };
 
     if lags.is_empty() {
         eprintln!("error: no samples collected ({status})");
-        let _ = write_run_json(&a.out, status, &a, &ctx, &slack, &loadavg_end);
+        let _ = write_run_json(
+            &a.out,
+            status,
+            &a,
+            &ctx,
+            &slack,
+            &loadavg_end,
+            Some(ctxt_start),
+        );
         exit(1);
     }
 
     let summary = summarise(&lags, period_ns);
-    if let Err(e) = write_metrics(&a.out, &summary, &a) {
+    if let Err(e) = write_metrics(
+        &a.out,
+        &summary,
+        &a,
+        ctxt_switch_delta(ctxt_start, ctxt_end),
+    ) {
         eprintln!("error: cannot write metrics.json: {e}");
         exit(1);
     }
-    if let Err(e) = write_run_json(&a.out, status, &a, &ctx, &slack, &loadavg_end) {
+    if let Err(e) = write_run_json(
+        &a.out,
+        status,
+        &a,
+        &ctx,
+        &slack,
+        &loadavg_end,
+        Some(ctxt_start),
+    ) {
         eprintln!("error: cannot finalise run.json: {e}");
         exit(1);
     }
@@ -641,6 +866,118 @@ mod tests {
     fn requested_slack_is_reported_as_effective() {
         let slack = apply_timer_slack(Some(2_000));
         assert_eq!(slack.effective_ns, 2_000);
+    }
+
+    /// The selection the loop actually makes, expressed over a whole vector so
+    /// the boundary can be asserted as a set rather than one bool at a time.
+    fn selected_indices(lags: &[i64], threshold_ns: i64) -> Vec<usize> {
+        lags.iter()
+            .enumerate()
+            .filter(|&(_, &lag)| exceeds_threshold(lag, threshold_ns))
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    #[test]
+    fn stall_filter_selects_exactly_the_lags_above_the_threshold() {
+        let lags = [0i64, 99_999, 100_000, 250_000, 100_001, 1_458_000, 12];
+        assert_eq!(
+            selected_indices(&lags, 100_000),
+            vec![3, 4, 5],
+            "only 250us, 100.001us and 1458us exceed 100us"
+        );
+    }
+
+    #[test]
+    fn threshold_comparison_is_strictly_greater() {
+        // Documented contract: a lag exactly at the threshold is in budget.
+        // Changing this to `>=` would silently change every trace's row count.
+        assert!(!exceeds_threshold(100_000, 100_000));
+        assert!(exceeds_threshold(100_001, 100_000));
+        // A zero threshold still ignores perfectly on-time samples.
+        assert!(!exceeds_threshold(0, 0));
+        assert!(exceeds_threshold(1, 0));
+        // Negative lags (early wake-ups) are never stalls.
+        assert!(!exceeds_threshold(-5_000, 0));
+        // Nothing exceeds an unreachable threshold.
+        assert!(selected_indices(&[0, 1_000_000, 5_000_000], i64::MAX).is_empty());
+    }
+
+    #[test]
+    fn parses_a_realistic_proc_status_fragment() {
+        // Shape copied from a real /proc/self/status: the keys sit among many
+        // other lines, and the values are whitespace-padded.
+        let fragment = "\
+Name:\treplay-feed
+State:\tS (sleeping)
+Tgid:\t1
+VmRSS:\t   3124 kB
+voluntary_ctxt_switches:\t1234
+nonvoluntary_ctxt_switches:\t0
+";
+        let c = parse_ctxt_switches(fragment);
+        assert_eq!(c.voluntary, Some(1234));
+        assert_eq!(c.nonvoluntary, Some(0));
+    }
+
+    #[test]
+    fn empty_status_yields_nulls_not_zeros() {
+        let c = parse_ctxt_switches("");
+        assert_eq!(c.voluntary, None);
+        assert_eq!(c.nonvoluntary, None);
+        // Default is all-None, which is what read_ctxt_switches falls back to.
+        assert_eq!(c, CtxtSwitches::default());
+    }
+
+    #[test]
+    fn missing_or_malformed_key_yields_null_without_panicking() {
+        // No ctxt lines at all (as in some sandboxed /proc).
+        let c = parse_ctxt_switches("Name:\tprobe\nState:\tR\n");
+        assert_eq!(c.voluntary, None);
+        assert_eq!(c.nonvoluntary, None);
+
+        // One key present, the other absent.
+        let c = parse_ctxt_switches("voluntary_ctxt_switches: 7\n");
+        assert_eq!(c.voluntary, Some(7));
+        assert_eq!(c.nonvoluntary, None);
+
+        // Key present but the value is not a number: still null, not zero.
+        let c = parse_ctxt_switches("nonvoluntary_ctxt_switches: lots\n");
+        assert_eq!(c.nonvoluntary, None);
+    }
+
+    #[test]
+    fn delta_is_per_key_and_null_on_unknown_or_reversed() {
+        let start = CtxtSwitches {
+            voluntary: Some(100),
+            nonvoluntary: Some(3),
+        };
+        let end = CtxtSwitches {
+            voluntary: Some(140),
+            nonvoluntary: Some(3),
+        };
+        let d = ctxt_switch_delta(start, end);
+        assert_eq!(d.voluntary, Some(40));
+        assert_eq!(d.nonvoluntary, Some(0));
+
+        // A failed read at either end nulls that key only.
+        let missing = CtxtSwitches::default();
+        let d = ctxt_switch_delta(start, missing);
+        assert_eq!(d.voluntary, None);
+        assert_eq!(d.nonvoluntary, None);
+        let d = ctxt_switch_delta(
+            CtxtSwitches {
+                voluntary: Some(10),
+                nonvoluntary: None,
+            },
+            end,
+        );
+        assert_eq!(d.voluntary, Some(130));
+        assert_eq!(d.nonvoluntary, None);
+
+        // Counters going backwards means we are not comparing one thread.
+        let d = ctxt_switch_delta(end, start);
+        assert_eq!(d.voluntary, None);
     }
 
     #[test]
