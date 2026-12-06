@@ -41,6 +41,11 @@ ENV USER_HOME_DIR=/home/vscode
 # vscode-user steps from a writable home directory.
 WORKDIR /home/vscode
 
+# oh-my-zsh refuses to load completions from directories writable by group or
+# others ("Insecure completion-dependent directories detected"). These images
+# run with umask 002, so a cache/completions directory created by oh-my-zsh at
+# first shell start is 775 and the warning fires in every new container. The
+# RUN below creates it with a strict mode, so oh-my-zsh reuses that instead.
 RUN set -eu \
     && if [ -d "$HOME/.oh-my-zsh" ]; then rm -rf "$HOME/.oh-my-zsh"; fi \
     && { curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o /tmp/ohmyzsh-install.sh \
@@ -49,6 +54,8 @@ RUN set -eu \
            || { echo "ERROR: ohmyzsh install.sh did not return a shell script" >&2; exit 1; }; } \
     && sh /tmp/ohmyzsh-install.sh --unattended \
     && rm -f /tmp/ohmyzsh-install.sh \
+    && mkdir -p "$HOME/.oh-my-zsh/cache/completions" \
+    && chmod 755 "$HOME/.oh-my-zsh/cache" "$HOME/.oh-my-zsh/cache/completions" \
     && git clone https://github.com/zsh-users/zsh-syntax-highlighting.git $HOME/.oh-my-zsh/custom/plugins/zsh-syntax-highlighting \
     && git clone https://github.com/zsh-users/zsh-autosuggestions $HOME/.oh-my-zsh/custom/plugins/zsh-autosuggestions \
     && git clone --depth=1 https://github.com/romkatv/powerlevel10k.git $HOME/.oh-my-zsh/custom/themes/powerlevel10k \

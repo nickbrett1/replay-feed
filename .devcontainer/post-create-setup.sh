@@ -30,6 +30,12 @@ sudo chown -R "$CURRENT_USER:$CURRENT_USER" "$USER_HOME_DIR/.gemini"
 
 echo "INFO: Creating Oh My Zsh custom directories..."
 mkdir -p "$USER_HOME_DIR/.oh-my-zsh/custom/themes" "$USER_HOME_DIR/.oh-my-zsh/custom/plugins"
+# oh-my-zsh refuses to load completions from directories writable by group or
+# others ("Insecure completion-dependent directories detected"). Under umask 002
+# a cache/completions directory created at first shell start is 775, so create
+# it here and pin it to 755 (re-running this is harmless).
+mkdir -p "$USER_HOME_DIR/.oh-my-zsh/cache/completions"
+chmod 755 "$USER_HOME_DIR/.oh-my-zsh/cache" "$USER_HOME_DIR/.oh-my-zsh/cache/completions" 2>/dev/null || true
 
 if [ -f "/workspaces/replay-feed/.devcontainer/.zshrc" ]; then
     echo "INFO: Copying .zshrc to $USER_HOME_DIR/.zshrc"
