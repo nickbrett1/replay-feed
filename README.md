@@ -26,6 +26,37 @@ This project includes the following capabilities:
    cargo test
    ```
 
+## Timing probe artifacts
+
+`--config-id` is **required** (including with `--dry-run`): it is written into
+`run.json` and `metrics.json` and is the artifact attribution anchor.
+
+`metrics.json` keeps its existing keys unchanged and adds wake-path
+attribution alongside them:
+
+- `late_wake_count` — samples whose sleep returned at or after `target`
+  (`wake_lag_ns >= spin_us * 1000`); the spin body never ran, so the lag is
+  wake-path lateness.
+- `displacement_events` — maximal runs of **consecutive sample indices** that
+  are all late wakes. The index is ground truth; no gap tolerance is applied.
+- `max_event_consecutive_samples`, `max_event_duration_us`,
+  `max_event_peak_lag_us` — the longest such run.
+- `wake_lag_us` — min/p50/p99/p999/max of `wake_lag_ns`.
+- `spin_overshoot_count`, `spin_overshoot_max_us` — samples whose wake was on
+  time (`wake_lag_ns < spin_us * 1000`); their lag is the spin loop's own
+  overshoot, not the timer returning late.
+
+With `--spin-us 0` there is no spin budget to absorb lateness, so every
+sample that returns at or after `target` — in practice all of them — is
+classified as a late wake. The event metrics are therefore meaningful for
+`spin_us > 0`; for a spinless run they say the whole series is wake-path
+limited, which is true by definition.
+
+With `--stall-threshold-us` and `--stall-trace`, each recorded row is
+`index,lag_ns,monotonic_ns,wake_lag_ns,catchup`. The first three columns are
+unchanged; `catchup` is `1` when the immediate predecessor sample index was also
+above threshold, so `grep ',1$'` strips catch-up continuations.
+
 ## Secret scanning
 
 Every commit is scanned for credentials by `gitleaks`, and CI scans the

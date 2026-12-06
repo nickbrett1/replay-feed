@@ -55,7 +55,7 @@ steps:
         trap 'exit 143' TERM INT
         trap 'docker rm -f "$$CONTAINER" >/dev/null 2>&1 || true; docker rmi "$$SMOKE_IMAGE:$$BUILDKITE_COMMIT" >/dev/null 2>&1 || true' EXIT
         echo "running the batch job with --dry-run: it must exit 0 without doing the work"
-        if ! docker run --rm --name "$$CONTAINER" "$$SMOKE_IMAGE:$$BUILDKITE_COMMIT" '--dry-run'; then
+        if ! docker run --rm --name "$$CONTAINER" "$$SMOKE_IMAGE:$$BUILDKITE_COMMIT" '--dry-run' '--config-id' 'buildkite-smoke'; then
           echo "batch image did not exit 0 - it builds, but the job does not run:" >&2
           docker logs "$$CONTAINER" >&2 || true
           exit 1
