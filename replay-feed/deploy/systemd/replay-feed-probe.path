@@ -1,16 +1,7 @@
-[Unit]
-Description=Trigger for the replay-feed cfg3 probe
-Documentation=https://github.com/nickbrett1/replay-feed
+# Stray file — superseded
 
-[Path]
-# On-demand trigger that does not need root to fire. The unit itself needs root
-# once, to install; after that anyone who can write the trigger file can start a
-# cfg3 run:  touch /srv/appdata/replay-feed-spike/trigger
-#
-# The wrapper deletes the trigger as its first action, so the path unit re-arms
-# immediately and the next touch starts the next run.
-PathExists=/srv/appdata/replay-feed-spike/trigger
-Unit=replay-feed-probe.service
+This path was created by mistake (a duplicated `replay-feed/` prefix). The real
+cfg3 path unit is at `deploy/systemd/replay-feed-probe.path`.
 
-[Install]
-WantedBy=paths.target
+Not installed anywhere, and it references `replay-feed-probe.service` from the
+wrong directory, so copying it to `/etc/systemd/system/` by hand would not work.
