@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# ExecStart for deploy/systemd/replay-feed-probe.service -- the cfg3 run.
+#
+# Installed on ryzen as /srv/appdata/replay-feed-spike/bin/replay-feed-probe-run
+# and invoked by systemd, so it runs with the unit's RT limits already applied.
+#
+# Run it by hand ONLY to debug: as a plain process it gets no RT scheduling
+# (nick's hard RLIMIT_RTPRIO is 0), so a hand-run produces a number that looks
+# like cfg3 but is not.
+
+set -euo pipefail
+
+STATE=/srv/appdata/replay-feed-spike
+
+# Delete the trigger FIRST. replay-feed-probe.path fires on PathExists, and a
+# path unit does not re-fire until the file goes away -- so leaving it behind
+# would silently swallow every cfg3 run after the first. (This is the same
+# failure mode as Dagu's overlap_policy: skip: a trigger that appears to do
+# nothing and leaves no trace.)
+rm -f "$STATE/trigger"
+
+TS="$(date -u +%Y%m%dT%H%M%SZ)"
+OUT="$STATE/runs/cfg3-$TS"
+mkdir -p "$OUT"
+
+# Attribution anchor: the binary was extracted from this image (spike order
+# §7.3), so the digest -- not a local build hash -- is what makes the number
+# comparable to cfg1/cfg2.
+export IMAGE_DIGEST="$(cat "$STATE/deployed-digest" 2>/dev/null || echo unknown)"
+
+exec "$STATE/current/replay-feed" \
+  --rate-hz 1000 \
+  --duration-s "${DURATION_S:-120}" \
+  --spin-us 0 \
+  --config-id cfg3 \
+  --out "$OUT"
