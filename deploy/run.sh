@@ -34,12 +34,11 @@ RUNS_DIR="${RUNS_DIR:-/srv/appdata/replay-feed-spike/runs}"
 RATE_HZ="${RATE_HZ:-1000}"
 DURATION_S="${DURATION_S:-120}"
 SPIN_US="${SPIN_US:-0}"
-- 2>/dev/null || true
-config="${1:-}"
-tag="${2:-}"
 
 die() { echo "run.sh: $*" >&2; exit 1; }
 
+config="${1:-}"
+tag="${2:-}"
 [ -n "$config" ] || die "usage: run.sh <config-id> <image-tag> [--duration-s N]"
 [ -n "$tag" ] || die "usage: run.sh <config-id> <image-tag> [--duration-s N]"
 
