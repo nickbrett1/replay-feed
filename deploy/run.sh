@@ -18,7 +18,7 @@
 # CONFIG IDS (see the spike order §3 and §3.4)
 #   cfg1  baseline container, default flags
 #   cfg2  tuned container: ipc host, cpuset, rtprio, SYS_NICE
-#   cfg3  bare systemd service -- NOT run by this script, see deploy/README.md
+#   cfg3  bare host process -- NOT run by this script, see deploy/README.md
 #   cfg2a cfg1 + cpuset only          (bisect, only if cfg2 ~= cfg3)
 #   cfg2b cfg2a + ipc host            (bisect)
 #   cfg3b cfg3 without RT scheduling  (bisect)
@@ -34,6 +34,14 @@ RUNS_DIR="${RUNS_DIR:-/srv/appdata/replay-feed-spike/runs}"
 RATE_HZ="${RATE_HZ:-1000}"
 DURATION_S="${DURATION_S:-120}"
 SPIN_US="${SPIN_US:-0}"
+# Timer slack is per-thread and inherited from the kernel default (~50 us) by
+# every configuration alike, so leaving it unset means every config is running
+# against the same uncontrolled term. Pinning it is how the comparison opts out
+# of that -- but ONLY when asked: an unset value must reach the probe as an
+# absent flag, so the probe records the inherited default and calls no setter.
+# That keeps a run from this script comparable to every run collected before
+# the flag existed.
+TIMER_SLACK_NS="${TIMER_SLACK_NS:-}"
 
 die() { echo "run.sh: $*" >&2; exit 1; }
 
@@ -48,6 +56,8 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --duration-s) DURATION_S="${2:?--duration-s needs a value}"; shift 2 ;;
     --duration-s=*) DURATION_S="${1#*=}"; shift ;;
+    --timer-slack-ns) TIMER_SLACK_NS="${2:?--timer-slack-ns needs a value}"; shift 2 ;;
+    --timer-slack-ns=*) TIMER_SLACK_NS="${1#*=}"; shift ;;
     *) die "unknown argument $1" ;;
   esac
 done
@@ -76,6 +86,12 @@ ARGS=(
   --config-id "$config"
   --out /runs
 )
+
+# Only appended when set, so the argv below is byte-identical to a pre-flag run
+# when nobody asks for a slack pin.
+if [ -n "$TIMER_SLACK_NS" ]; then
+  ARGS+=(--timer-slack-ns "$TIMER_SLACK_NS")
+fi
 
 case "$config" in
   cfg1)
@@ -106,6 +122,7 @@ echo "config   $config"
 echo "image    $IMAGE_REPO:$tag"
 echo "out      $OUT_HOST"
 echo "flags    ${EXTRA[*]:-<none>}"
+echo "slack    ${TIMER_SLACK_NS:-unset (inherits kernel default)}"
 echo
 
 # Resolve the digest before running, from the local image if present, else from
@@ -118,5 +135,6 @@ docker run "${COMMON[@]}" "${EXTRA[@]}" "$IMAGE_REPO:$tag" "${ARGS[@]}"
 
 echo
 echo "wrote $OUT_HOST"
-echo "  run.json      status, config, digest, host state, applied sched policy"
+echo "  run.json      status, config, digest, host state, applied sched policy,"
+echo "                timer slack (requested/inherited/effective)"
 echo "  metrics.json  p50/p99/p999/max lag, drift, misses"
