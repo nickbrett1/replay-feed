@@ -94,6 +94,17 @@ fi
 # Would you like to use another custom folder than $ZSH/custom?
 # ZSH_CUSTOM=/path/to/new-custom-folder
 
+# oh-my-zsh refuses to load completions from directories that are writable by
+# group or others ("Insecure completion-dependent directories detected"). The
+# images run with umask 002, so a cache/completions directory oh-my-zsh has to
+# create itself lands as 775 and the warning fires on every shell start. Create
+# it with a strict mode before oh-my-zsh runs, and heal a directory that an
+# earlier shell (or a looser umask, e.g. 000) left group/world-writable.
+if [[ -d "$ZSH" ]]; then
+  mkdir -p "$ZSH/cache/completions"
+  chmod go-w "$ZSH/cache" "$ZSH/cache/completions" 2>/dev/null || true
+fi
+
 source $ZSH/oh-my-zsh.sh
 
 # Use a minimal prompt in Cursor chat terminals to avoid command detection issues
