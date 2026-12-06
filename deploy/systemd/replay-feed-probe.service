@@ -1,0 +1,46 @@
+[Unit]
+Description=replay-feed pacer probe (cfg3, bare host process)
+Documentation=https://github.com/nickbrett1/replay-feed
+# Triggered on demand by replay-feed-probe.path, never at boot and never on a
+# schedule: a cfg3 run has to be interleaved with the cfg1/cfg2 container runs
+# by whoever is driving the matrix (spike order §5).
+#
+#   touch /srv/appdata/replay-feed-spike/trigger
+
+[Service]
+Type=oneshot
+User=nick
+Group=nick
+WorkingDirectory=/srv/appdata/replay-feed-spike
+
+# /bin/bash prefix on purpose: the wrapper's exec bit is not relied on, so a
+# fresh clone or a 0644 checkout still works.
+ExecStart=/bin/bash /srv/appdata/replay-feed-spike/bin/replay-feed-probe-run
+
+# This block is the entire reason cfg3 needs a systemd unit at all.
+#
+# Measured on this host (recon 2026-12-06): nick's hard RLIMIT_RTPRIO is 0, so
+# `chrt -f 80` as nick returns EPERM and CPUSchedulingPolicy=fifo would be
+# silently ignored -- leaving a plain non-RT number wearing cfg3's name. That
+# is the failure that would flatter cfg3 in the wrong direction, so LimitRTPRIO
+# is load-bearing and AmbientCapabilities is the second belt for the same brace.
+CPUSchedulingPolicy=fifo
+CPUSchedulingPriority=80
+LimitRTPRIO=80
+LimitMEMLOCK=infinity
+AmbientCapabilities=CAP_SYS_NICE
+
+# MUST equal cfg2's --cpuset-cpus. A mismatch makes the cfg2-vs-cfg3 comparison
+# meaningless (spike order §3.3).
+CPUAffinity=5 13
+
+IOSchedulingClass=best-effort
+
+# A triggered oneshot must not loop: one trigger, one run.
+Restart=no
+# Must exceed the longest --duration-s used by the matrix (120 s).
+TimeoutStartSec=600
+
+[Install]
+# Deliberately no WantedBy: the service is started by the path unit, and an
+# `systemctl enable` of the service itself would be a mistake.
