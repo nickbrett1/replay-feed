@@ -1,0 +1,61 @@
+{
+  "name": "replay-feed",
+  "runArgs": [
+    "--name",
+    "replay-feed-devcontainer",
+    "--sysctl",
+    "net.ipv6.conf.all.disable_ipv6=1",
+    "--cap-add=NET_ADMIN",
+    "--device=/dev/net/tun",
+    "--stop-timeout",
+    "30"
+  ],
+  "build": {
+    "dockerfile": "Dockerfile"
+  },
+  "workspaceFolder": "/workspaces/replay-feed",
+  "remoteUser": "vscode",
+  "features": {
+    "ghcr.io/devcontainers/features/common-utils:2": {
+      "installZsh": true,
+      "configureZshAsDefaultShell": true,
+      "installOhMyZsh": true,
+      "upgradePackages": true,
+      "username": "vscode"
+    },
+    "ghcr.io/devcontainers-extra/features/apt-packages:1": {
+      "packages": "socat"
+    },
+    "ghcr.io/devcontainers/features/node:1": {
+      "version": "lts"
+    }
+  },
+  "mounts": [
+    "source=replay-feed-tailscale-state,target=/var/lib/tailscale,type=volume",
+    "source=${localEnv:HOME}/.doppler,target=/home/vscode/.doppler,type=bind",
+    "source=gemini-cli-settings,target=/home/vscode/.gemini,type=volume",
+    "source=${localEnv:HOME}/.ssh,target=/home/vscode/.ssh-host,type=bind"
+  ],
+  "forwardPorts": [],
+  "containerEnv": {
+    "LANG": "en_US.UTF-8",
+    "LC_ALL": "en_US.UTF-8",
+    "GOOSE_STATE_MACHINE": "1"
+  },
+  "postCreateCommand": "bash .devcontainer/post-create-setup.sh",
+  "postStartCommand": "bash /workspaces/replay-feed/.devcontainer/post-start-setup.sh",
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "pcassidy75.tmux-integrated",
+        "vsc-mermaid.mermaid-preview",
+        "doppler.doppler-vscode",
+        "saoudrizwan.claude-dev",
+        "GitHub.copilot",
+        "ms-azuretools.vscode-docker",
+        "rust-lang.rust-analyzer",
+        "tamasfe.even-better-toml"
+      ]
+    }
+  }
+}
