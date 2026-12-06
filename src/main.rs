@@ -207,11 +207,35 @@ fn exceeds_threshold(lag_ns: i64, threshold_ns: i64) -> bool {
     lag_ns > threshold_ns
 }
 
+/// CSV column contract. The first three columns are frozen: existing consumers
+/// do `awk -F, '{print $2, $3}'`, so they must not move. `wake_lag_ns` and
+/// `catchup` are appended as trailing columns.
+const STALL_TRACE_HEADER: &str = "index,lag_ns,monotonic_ns,wake_lag_ns,catchup";
+
+fn stall_row(
+    index: usize,
+    lag_ns: i64,
+    monotonic_ns: i64,
+    wake_lag_ns: i64,
+    catchup: bool,
+) -> String {
+    format!(
+        "{index},{lag_ns},{monotonic_ns},{wake_lag_ns},{}\n",
+        u8::from(catchup)
+    )
+}
+
 /// Append-only CSV of the samples whose lag exceeded `--stall-threshold-us`.
-/// Deliberately boring: one header line, then `index,lag_ns,monotonic_ns`.
+/// Deliberately boring: one header line, then
+/// `index,lag_ns,monotonic_ns,wake_lag_ns,catchup`.
 struct StallTrace {
     out: BufWriter<File>,
     threshold_ns: i64,
+    /// Whether the previous *sample index* was above threshold. Used only to
+    /// mark a catch-up continuation; the run's event counts are computed in
+    /// `WakeStats`, not here.
+    prev_above: bool,
+    prev_index: Option<usize>,
     /// Set after a write failure. The trace degrades to partial with a warning
     /// on stderr; it never fails the run, because it is diagnostic.
     broken: bool,
@@ -220,21 +244,34 @@ struct StallTrace {
 impl StallTrace {
     fn create(path: &Path, threshold_ns: i64) -> std::io::Result<StallTrace> {
         let mut out = BufWriter::new(File::create(path)?);
-        out.write_all(b"index,lag_ns,monotonic_ns\n")?;
+        out.write_all(STALL_TRACE_HEADER.as_bytes())?;
+        out.write_all(b"\n")?;
         Ok(StallTrace {
             out,
             threshold_ns,
+            prev_above: false,
+            prev_index: None,
             broken: false,
         })
     }
 
-    /// `lag_ns` and `monotonic_ns` are values the loop already has, so an
-    /// untraced run pays nothing and a traced run adds no `clock_gettime`.
-    fn record(&mut self, index: usize, lag_ns: i64, monotonic_ns: i64) {
-        if self.broken || !exceeds_threshold(lag_ns, self.threshold_ns) {
+    /// `lag_ns`, `monotonic_ns` and `wake_lag_ns` are values the loop already
+    /// has, so an untraced run pays nothing extra for the trace.
+    fn record(&mut self, index: usize, lag_ns: i64, monotonic_ns: i64, wake_lag_ns: i64) {
+        let above = exceeds_threshold(lag_ns, self.threshold_ns);
+        // A catch-up continuation is a stall whose immediate predecessor
+        // sample index was also above threshold. At a fixed rate the index is
+        // ground truth, so no gap tolerance is invented here.
+        let catchup = above && self.prev_above && self.prev_index == index.checked_sub(1);
+        self.prev_above = above;
+        self.prev_index = Some(index);
+        if self.broken || !above {
             return;
         }
-        if let Err(e) = writeln!(self.out, "{index},{lag_ns},{monotonic_ns}") {
+        if let Err(e) = self
+            .out
+            .write_all(stall_row(index, lag_ns, monotonic_ns, wake_lag_ns, catchup).as_bytes())
+        {
             eprintln!("warning: stall trace write failed, tracing disabled: {e}");
             self.broken = true;
         }
@@ -288,19 +325,28 @@ const USAGE: &str = "\
 replay-feed timing probe (spike)
 
 USAGE:
-  replay-feed --rate-hz <hz> --duration-s <s> --out <dir> [--spin-us <us>]
-              [--timer-slack-ns <ns>] [--config-id <id>]
+  replay-feed --rate-hz <hz> --duration-s <s> --out <dir> --config-id <id>
+              [--spin-us <us>] [--timer-slack-ns <ns>]
               [--stall-threshold-us <us> --stall-trace <path>]
-  replay-feed --dry-run        print parameters, measure nothing, exit 0
+  replay-feed --dry-run --config-id <id>
+                               print parameters, measure nothing, exit 0
   replay-feed --help
+
+--config-id is required on every invocation, including --dry-run. It is the
+artifact attribution anchor: a run without it cannot be told apart from any
+other run whose directory was reused.
 
 --timer-slack-ns pins the per-thread timer slack in nanoseconds (1..=1000000000).
 When omitted, the inherited kernel default is recorded and left untouched.
 
 --stall-threshold-us records every sample whose lag exceeds <us> (strictly
-greater) as one CSV line \"index,lag_ns,monotonic_ns\" in --stall-trace. Both
-flags are required together; when neither is given no trace file is written and
-the run is unchanged.
+greater) as one CSV line in --stall-trace. Columns are
+\"index,lag_ns,monotonic_ns,wake_lag_ns,catchup\": the first three are unchanged,
+wake_lag_ns is how late the sleep returned relative to its own requested wake
+instant, and catchup is 1 when this sample's immediate predecessor sample index
+was also above threshold (a catch-up continuation), else 0. Both flags are
+required together; when neither is given no trace file is written and the run
+is unchanged.
 
 The --dry-run form is what the generated Buildkite batch smoke gate runs; it
 must exit 0 without touching the filesystem.";
@@ -325,7 +371,8 @@ fn parse_args() -> Args {
         stall_threshold_us: None,
         stall_trace: None,
         out: PathBuf::new(),
-        config_id: "unknown".to_string(),
+        // Empty means "not supplied"; checked below and rejected loudly.
+        config_id: String::new(),
         dry_run: false,
     };
     let mut have_out = false;
@@ -378,6 +425,15 @@ fn parse_args() -> Args {
 
     if !have_out && !a.dry_run {
         usage_err("--out is required (except with --dry-run)");
+    }
+
+    // Required, not defaulted: six consecutive runs once produced
+    // "config_id": "unknown" and were attributable only by directory name.
+    // Fail in the same loud style as apply_timer_slack rather than inventing
+    // an identity for the run.
+    if a.config_id.is_empty() {
+        eprintln!("error: --config-id is required and must not be empty");
+        exit(1);
     }
 
     // Detecting stalls and then discarding them is a mistake, and so is naming
@@ -435,10 +491,21 @@ fn sched_policy_name(id: i32) -> String {
 }
 
 fn context() -> Ctx {
-    let mut sp = SchedParam::default();
-    // pid 0 means "the calling process".
+    // pid 0 means "the calling process". Both calls are checked: a failed
+    // sched_getparam used to leave sched_priority at 0 and still report a
+    // plausible but fabricated policy/priority pair in run.json.
     let policy = unsafe { sched_getscheduler(0) };
-    unsafe { sched_getparam(0, &mut sp) };
+    if policy < 0 {
+        let e = errno();
+        eprintln!("error: sched_getscheduler(0) failed: {e}");
+        exit(1);
+    }
+    let mut sp = SchedParam::default();
+    if unsafe { sched_getparam(0, &mut sp) } < 0 {
+        let e = errno();
+        eprintln!("error: sched_getparam(0) failed: {e}");
+        exit(1);
+    }
     Ctx {
         started_unix: SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -544,6 +611,80 @@ fn percentile(sorted: &[i64], p: f64) -> i64 {
     sorted[idx]
 }
 
+/// Wake-path attribution, accumulated in one pass so the loop never has to
+/// keep a second timestamp vector just to measure event durations.
+///
+/// A "late wake" is a sample whose sleep returned at or after `target`
+/// (`wake_lag_ns >= spin_ns`): the spin body never executed, so all of that
+/// sample's lag is wake-path lateness. A "displacement event" is a maximal run
+/// of consecutive sample indices that are all late wakes — the definition is
+/// deliberately index-based, because at a fixed rate the index is ground truth
+/// and the observed 12-18 us catch-up spacing is exactly what a run looks like.
+#[derive(Default, Debug)]
+struct WakeStats {
+    late_wake_count: u64,
+    displacement_events: u64,
+    max_event_consecutive_samples: u64,
+    max_event_duration_ns: i64,
+    max_event_peak_lag_ns: i64,
+    /// Samples whose wake was on time (`wake_lag_ns < spin_ns`). Any lag there
+    /// is the spin loop's own overshoot, not the timer returning late.
+    spin_overshoot_count: u64,
+    spin_overshoot_max_ns: i64,
+    // Current run state (not emitted).
+    run_samples: u64,
+    run_start_mono_ns: i64,
+    run_peak_lag_ns: i64,
+}
+
+impl WakeStats {
+    fn record(&mut self, lag_ns: i64, wake_lag_ns: i64, monotonic_ns: i64, spin_ns: i64) {
+        if wake_lag_ns >= spin_ns {
+            self.late_wake_count += 1;
+            if self.run_samples == 0 {
+                self.displacement_events += 1;
+                self.run_start_mono_ns = monotonic_ns;
+                self.run_peak_lag_ns = lag_ns;
+            } else {
+                self.run_peak_lag_ns = self.run_peak_lag_ns.max(lag_ns);
+            }
+            self.run_samples += 1;
+            // Strictly longer keeps the first longest run on a tie, which is
+            // an arbitrary but stable choice; peak lag is that run's peak.
+            if self.run_samples > self.max_event_consecutive_samples {
+                self.max_event_consecutive_samples = self.run_samples;
+                self.max_event_duration_ns = monotonic_ns - self.run_start_mono_ns;
+                self.max_event_peak_lag_ns = self.run_peak_lag_ns;
+            }
+        } else {
+            self.spin_overshoot_count += 1;
+            self.spin_overshoot_max_ns = self.spin_overshoot_max_ns.max(lag_ns);
+            self.run_samples = 0;
+        }
+    }
+}
+
+struct WakeLagSummary {
+    min_us: f64,
+    p50_us: f64,
+    p99_us: f64,
+    p999_us: f64,
+    max_us: f64,
+}
+
+fn summarise_wake_lags(wake_lags: &[i64]) -> WakeLagSummary {
+    let mut sorted = wake_lags.to_vec();
+    sorted.sort_unstable();
+    let us = |ns: i64| ns as f64 / NS_PER_US as f64;
+    WakeLagSummary {
+        min_us: us(*sorted.first().unwrap_or(&0)),
+        p50_us: us(percentile(&sorted, 50.0)),
+        p99_us: us(percentile(&sorted, 99.0)),
+        p999_us: us(percentile(&sorted, 99.9)),
+        max_us: us(*sorted.last().unwrap_or(&0)),
+    }
+}
+
 struct Summary {
     p50_us: f64,
     p99_us: f64,
@@ -600,7 +741,16 @@ fn summarise(lags: &[i64], period_ns: i64) -> Summary {
     }
 }
 
-fn write_metrics(dir: &Path, s: &Summary, a: &Args, ctxt: CtxtSwitches) -> std::io::Result<()> {
+fn write_metrics(
+    dir: &Path,
+    s: &Summary,
+    w: &WakeStats,
+    wl: &WakeLagSummary,
+    a: &Args,
+    ctxt: CtxtSwitches,
+) -> std::io::Result<()> {
+    // Existing keys keep their names, order and meanings. Every wake-path
+    // field is appended after `ctxt_switches` so this stays purely additive.
     let body = format!(
         "{{\n  \"config_id\": \"{}\",\n  \"params\": {{ \"rate_hz\": {}, \
          \"duration_s\": {}, \"spin_us\": {}, \"n_samples\": {} }},\n  \
@@ -608,7 +758,14 @@ fn write_metrics(dir: &Path, s: &Summary, a: &Args, ctxt: CtxtSwitches) -> std::
          \"p999\": {:.3}, \"max\": {:.3} }},\n  \"negative_lag_count\": {},\n  \
          \"drift_us\": {:.3},\n  \"misses\": {},\n  \"max_consecutive_misses\": {},\n  \
          \"worst_consecutive_overshoot_us\": {:.3},\n  \
-         \"ctxt_switches\": {}\n}}\n",
+         \"ctxt_switches\": {},\n  \
+         \"late_wake_count\": {},\n  \"displacement_events\": {},\n  \
+         \"max_event_consecutive_samples\": {},\n  \
+         \"max_event_duration_us\": {:.3},\n  \
+         \"max_event_peak_lag_us\": {:.3},\n  \
+         \"wake_lag_us\": {{ \"min\": {:.3}, \"p50\": {:.3}, \"p99\": {:.3}, \
+         \"p999\": {:.3}, \"max\": {:.3} }},\n  \
+         \"spin_overshoot_count\": {},\n  \"spin_overshoot_max_us\": {:.3}\n}}\n",
         esc(&a.config_id),
         a.rate_hz,
         a.duration_s,
@@ -625,6 +782,18 @@ fn write_metrics(dir: &Path, s: &Summary, a: &Args, ctxt: CtxtSwitches) -> std::
         s.max_consecutive_misses,
         s.worst_consecutive_overshoot_us,
         json_ctxt_switches(Some(ctxt)),
+        w.late_wake_count,
+        w.displacement_events,
+        w.max_event_consecutive_samples,
+        w.max_event_duration_ns as f64 / NS_PER_US as f64,
+        w.max_event_peak_lag_ns as f64 / NS_PER_US as f64,
+        wl.min_us,
+        wl.p50_us,
+        wl.p99_us,
+        wl.p999_us,
+        wl.max_us,
+        w.spin_overshoot_count,
+        w.spin_overshoot_max_ns as f64 / NS_PER_US as f64,
     );
     fs::write(dir.join("metrics.json"), body)
 }
@@ -707,6 +876,9 @@ fn main() {
     let ctxt_start = read_ctxt_switches();
     let origin = now_ns();
     let mut lags: Vec<i64> = Vec::with_capacity(n);
+    let mut wake_lags: Vec<i64> = Vec::with_capacity(n);
+    let mut wake_stats = WakeStats::default();
+    let spin_ns = a.spin_us * NS_PER_US;
     let mut aborted = false;
 
     for i in 0..n {
@@ -715,13 +887,22 @@ fn main() {
             break;
         }
         let target = origin + (i as i64) * period_ns;
+        // The instant the sleep was asked to return at. With spin_us == 0 this
+        // is exactly `target`, and the sleep call is unchanged.
+        let scheduled_wake = target - spin_ns;
+        sleep_until(scheduled_wake);
+        // Taken immediately after the sleep returns and before the spin
+        // begins. This is the only reading that can separate "the timer or
+        // scheduler returned late" from "we woke on time and the spin loop
+        // overshot". One extra clock_gettime per sample, outside the spin
+        // loop: the spin body and the power-of-two pacing arithmetic are
+        // untouched.
+        let wake = now_ns();
+        let wake_lag = wake - scheduled_wake;
         if a.spin_us > 0 {
-            sleep_until(target - a.spin_us * NS_PER_US);
             while now_ns() < target {
                 std::hint::spin_loop();
             }
-        } else {
-            sleep_until(target);
         }
         // One clock_gettime, bound to a name: the lag and the trace line must
         // describe the same instant, and the untraced path must not pay for a
@@ -729,8 +910,10 @@ fn main() {
         let now = now_ns();
         let lag = now - target;
         lags.push(lag);
+        wake_lags.push(wake_lag);
+        wake_stats.record(lag, wake_lag, now, spin_ns);
         if let Some(t) = stall_trace.as_mut() {
-            t.record(i, lag, now);
+            t.record(i, lag, now, wake_lag);
         }
     }
 
@@ -758,9 +941,12 @@ fn main() {
     }
 
     let summary = summarise(&lags, period_ns);
+    let wake_lag_summary = summarise_wake_lags(&wake_lags);
     if let Err(e) = write_metrics(
         &a.out,
         &summary,
+        &wake_stats,
+        &wake_lag_summary,
         &a,
         ctxt_switch_delta(ctxt_start, ctxt_end),
     ) {
@@ -989,5 +1175,130 @@ nonvoluntary_ctxt_switches:\t0
         assert_eq!(s.negatives, 0);
         assert_eq!(s.p50_us, 0.0);
         assert_eq!(s.drift_us, 0.0);
+    }
+
+    // ---- wake-path attribution -------------------------------------------
+
+    const SPIN_NS: i64 = 5_000;
+
+    /// Feed a synthetic series through the exact accumulator the loop uses.
+    /// Monotonic timestamps advance one period per sample, as at 1 kHz.
+    fn wake_stats_for(wake_lags: &[i64], lags: &[i64], spin_ns: i64) -> WakeStats {
+        assert_eq!(wake_lags.len(), lags.len());
+        let mut s = WakeStats::default();
+        for i in 0..wake_lags.len() {
+            s.record(lags[i], wake_lags[i], i as i64 * PERIOD_NS, spin_ns);
+        }
+        s
+    }
+
+    #[test]
+    fn all_on_time_wakes_are_zero_events() {
+        let s = wake_stats_for(&[100, 200, 50], &[200, 300, 150], SPIN_NS);
+        assert_eq!(s.late_wake_count, 0);
+        assert_eq!(s.displacement_events, 0);
+        assert_eq!(s.max_event_consecutive_samples, 0);
+        assert_eq!(s.max_event_duration_ns, 0);
+        assert_eq!(s.max_event_peak_lag_ns, 0);
+        // Every sample is on time, so all three are spin-loop samples.
+        assert_eq!(s.spin_overshoot_count, 3);
+    }
+
+    #[test]
+    fn one_isolated_late_wake_is_one_event_of_one_sample() {
+        let s = wake_stats_for(&[100, 6_000, 100], &[150, 7_000, 160], SPIN_NS);
+        assert_eq!(s.late_wake_count, 1);
+        assert_eq!(s.displacement_events, 1);
+        assert_eq!(s.max_event_consecutive_samples, 1);
+        // A one-sample event spans zero wall time.
+        assert_eq!(s.max_event_duration_ns, 0);
+        assert_eq!(s.max_event_peak_lag_ns, 7_000);
+    }
+
+    #[test]
+    fn five_consecutive_late_wakes_are_one_event_of_five_samples() {
+        let wake_lags = [100, 6_000, 6_000, 6_000, 6_000, 6_000, 100];
+        let lags = [150, 7_000, 7_100, 7_200, 7_300, 7_400, 160];
+        let s = wake_stats_for(&wake_lags, &lags, SPIN_NS);
+        assert_eq!(s.late_wake_count, 5);
+        assert_eq!(s.displacement_events, 1);
+        assert_eq!(s.max_event_consecutive_samples, 5);
+        // First late sample is index 1, last is index 5: 4 periods = 4000 us.
+        assert_eq!(s.max_event_duration_ns, 4 * PERIOD_NS);
+        assert_eq!(s.max_event_peak_lag_ns, 7_400);
+    }
+
+    #[test]
+    fn two_separated_runs_are_two_events() {
+        let s = wake_stats_for(
+            &[6_000, 100, 6_000, 100],
+            &[7_000, 150, 7_100, 160],
+            SPIN_NS,
+        );
+        assert_eq!(s.late_wake_count, 2);
+        assert_eq!(s.displacement_events, 2);
+        assert_eq!(s.max_event_consecutive_samples, 1);
+    }
+
+    #[test]
+    fn late_wake_at_the_very_last_sample_is_not_dropped() {
+        let s = wake_stats_for(&[100, 100, 6_000], &[150, 160, 7_000], SPIN_NS);
+        assert_eq!(s.late_wake_count, 1);
+        assert_eq!(s.displacement_events, 1);
+        assert_eq!(s.max_event_consecutive_samples, 1);
+        assert_eq!(s.max_event_peak_lag_ns, 7_000);
+    }
+
+    #[test]
+    fn high_lag_with_an_on_time_wake_is_spin_overshoot_not_a_late_wake() {
+        // The sleep returned before target (wake_lag < spin_ns), yet the
+        // sample finished 1-2 ms late: that is the loop, not the wake path.
+        let s = wake_stats_for(&[100, 200], &[1_000_000, 2_000_000], SPIN_NS);
+        assert_eq!(s.late_wake_count, 0);
+        assert_eq!(s.displacement_events, 0);
+        assert_eq!(s.max_event_consecutive_samples, 0);
+        assert_eq!(s.spin_overshoot_count, 2);
+        assert_eq!(s.spin_overshoot_max_ns, 2_000_000);
+    }
+
+    // ---- stall trace CSV -------------------------------------------------
+
+    #[test]
+    fn csv_header_and_first_three_columns_cannot_move() {
+        // Frozen contract: existing consumers do `awk -F, '{print $2, $3}'`.
+        let header: Vec<&str> = STALL_TRACE_HEADER.split(',').collect();
+        assert_eq!(&header[..3], &["index", "lag_ns", "monotonic_ns"]);
+        assert_eq!(
+            header,
+            vec!["index", "lag_ns", "monotonic_ns", "wake_lag_ns", "catchup"]
+        );
+
+        let row = stall_row(7, 1_234, 9_999, 4_321, true);
+        let cols: Vec<&str> = row.trim_end().split(',').collect();
+        assert_eq!(&cols[..3], &["7", "1234", "9999"]);
+        assert_eq!(cols[3], "4321", "wake_lag_ns is the trailing 4th column");
+        assert_eq!(cols[4], "1", "catchup is the trailing 5th column");
+    }
+
+    #[test]
+    fn catchup_marks_only_a_consecutive_continuation() {
+        let path =
+            std::env::temp_dir().join(format!("replay-feed-stall-test-{}.csv", std::process::id()));
+        let mut t = StallTrace::create(&path, 100_000).expect("create trace");
+        // under, first-of-run, continuation, break, new run
+        t.record(0, 50_000, 0, 0);
+        t.record(1, 200_000, 1, 0);
+        t.record(2, 300_000, 2, 0);
+        t.record(3, 50_000, 3, 0);
+        t.record(4, 200_000, 4, 0);
+        t.finish();
+
+        let text = std::fs::read_to_string(&path).expect("read trace");
+        let _ = std::fs::remove_file(&path);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0], STALL_TRACE_HEADER);
+        assert_eq!(lines[1], "1,200000,1,0,0");
+        assert_eq!(lines[2], "2,300000,2,0,1");
+        assert_eq!(lines[3], "4,200000,4,0,0");
     }
 }

@@ -24,7 +24,7 @@ LABEL org.opencontainers.image.source=https://github.com/nickbrett1/replay-feed
 COPY --from=build /app/target/release/replay-feed /usr/local/bin/replay-feed
 
 # ENTRYPOINT, not CMD. The generated batch smoke gate runs
-#     docker run --rm <image> --dry-run
+#     docker run --rm <image> --dry-run --config-id buildkite-smoke
 # and with `CMD ["replay-feed"]` plus no ENTRYPOINT, Docker execs `--dry-run`
 # as the *binary* — "executable file not found" — so that gate can never pass.
 # The image's entrypoint has to be the binary itself for the gate's contract
