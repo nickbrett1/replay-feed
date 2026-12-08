@@ -2,3 +2,14 @@
 name = "replay-feed"
 version = "0.1.0"
 edition = "2021"
+
+[dependencies]
+# DBN header parsing/encoding. The design note §5.3/§10 is explicit: do not
+# write a DBN parser. Default features bring zstd, so `.dbn.zst` reads need no
+# direct zstd dependency.
+dbn = "0.76"
+# Sidecar JSON (manifest/metadata/condition) and the machine-readable summary.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# §4.5 term 5's integrity half: verify manifest.files[].hash (sha256).
+sha2 = "0.10"

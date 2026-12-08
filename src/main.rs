@@ -8,6 +8,8 @@
 //! registry checksum into Cargo.lock by hand. A handful of `extern "C"`
 //! declarations is cheaper, and it keeps the lockfile honest.
 
+mod contract;
+
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -799,6 +801,13 @@ fn write_metrics(
 }
 
 fn main() {
+    // The archive contract checker (§4.5, build step §9.1) is a subcommand, so
+    // the probe's existing flag surface is untouched.
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    if argv.first().map(String::as_str) == Some("contract") {
+        exit(contract::run(&argv[1..]));
+    }
+
     let a = parse_args();
     let period_ns = 1_000_000_000i64 / a.rate_hz as i64;
     let n = (a.rate_hz as u64 * a.duration_s) as usize;
