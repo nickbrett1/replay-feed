@@ -3,6 +3,9 @@
 Build step §9.1 of `projects/replay-feed/replay-feed-design.md`: the §4.5
 archive contract test, written *before* any replay code.
 
+PR: https://github.com/nickbrett1/replay-feed/pull/2 (branch
+`feature/archive-contract-test`, not merged).
+
 Status: **implemented, compiled, and green locally.** `--fixture` runs in CI;
 `--archive` is for a human on `ryzen`/the NAS and was **not run here** (the real
 path is not reachable from this container). The checks that depend on real data
