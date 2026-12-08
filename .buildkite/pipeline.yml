@@ -36,6 +36,22 @@ steps:
       - cargo build --locked
       - cargo test --locked
 
+  - label: ":page_facing_up: Archive contract test (fixture)"
+    key: contract_fixture
+    depends_on:
+      - build
+    agents:
+      queue: linux-ci
+    plugins:
+      - docker#v5.13.0:
+          image: "rust:1-slim"
+          platform: linux/amd64
+          workdir: /workdir
+    commands:
+      # Hermetic: builds synthetic request trees in a temp dir, no NAS and no
+      # network. The real archive is checked by a human with `--archive`.
+      - cargo run --locked --quiet -- contract --fixture
+
   - label: ":male-doctor: Smoke test image (runs and exits 0)"
     key: docker_batch_smoke
     depends_on:

@@ -26,6 +26,31 @@ This project includes the following capabilities:
    cargo test
    ```
 
+## Archive contract checker (§4.5, build step §9.1)
+
+The replay source's only interface to the archive is the §4.5 contract. Before
+any replay code, that contract is a check:
+
+```bash
+cargo run -- contract --fixture              # hermetic self-test; what CI runs
+cargo run -- contract --archive [<path>]     # check a real tree
+```
+
+`--fixture` builds synthetic request trees in a temp dir and proves the checker
+detects each violation (size/hash mismatch, unlisted file, in-flight marker,
+header/sidecar disagreement, bad job id) while a healthy tree passes. It needs
+neither the NAS nor the network.
+
+`--archive` checks a real tree. The path defaults to
+`$REPLAY_FEED_ARCHIVE_ROOT`, then `/volume1/marketdata/backup/raw` (§4.5 term 1
+as written says `/volume1/marketdata/`; the real root is `backup/raw`). It is
+read-only and is run by hand, not by CI.
+
+One line per check is printed with `PASS`, `FAIL`, `SKIP` or `INFO`, followed by
+a JSON summary. A `SKIP` is deliberately distinct from a `PASS`: it proves
+nothing. Exit status is non-zero if any check failed. `term8.overlaps` is
+`INFO`, never a failure — overlaps are explicitly allowed by the contract.
+
 ## Timing probe artifacts
 
 `--config-id` is **required** (including with `--dry-run`): it is written into
