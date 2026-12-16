@@ -43,12 +43,19 @@ prerequisites.
 ## 2. Run it
 
 Always run with `--rm` and pin the commit SHA: an immutable image is the only
-thing that makes a scheduled run reproducible.
+thing that makes a scheduled run reproducible. Add `--pull always` so the run
+fetches the image at start time rather than depending on a background puller
+(Watchtower does not manage batch containers).
 
 ```bash
-docker run --rm \
+docker run --rm --pull always \
   ghcr.io/nickbrett1/replay-feed:<commit-sha>
 ```
+
+To run the newest build of `main` without pinning, pull explicitly first and
+use the resulting image — `docker run --rm --pull always ghcr.io/nickbrett1/replay-feed:latest ...`
+does the same in one step. Record the resolved digest from `docker image inspect`
+with the run artifacts if the run needs to be reproducible.
 
 The mount set is a contract between this image and whoever invokes it. The
 entrypoint must assert every path it expects exists and is readable, and exit
@@ -60,7 +67,8 @@ non-zero naming the missing path — a DAG/image mismatch then fails run #1 with
 
 `docker-compose.yml` is generated with `restart: "no"`, because a finished job
 must not be restarted by Docker. `docker compose run --rm app` is equivalent to
-the `docker run` above and reads the same `.env`.
+the `docker run` above and reads the same `.env`. To ensure the newest image is
+fetched, run `docker compose pull app` before `docker compose run --rm app`.
 
 ## 4. Rolling back / pinning a version
 
