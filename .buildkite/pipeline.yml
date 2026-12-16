@@ -30,6 +30,9 @@ steps:
           platform: linux/amd64
           workdir: /workdir
     commands:
+      # rusteron/openssl-sys need pkg-config + OpenSSL headers; the Aeron C
+      # libraries link against libbsd/libuuid.
+      - apt-get update && apt-get install -y --no-install-recommends pkg-config libssl-dev libbsd-dev uuid-dev
       - rustup component add rustfmt clippy
       - cargo fmt --check
       - cargo clippy --all-targets -- -D warnings
@@ -50,6 +53,7 @@ steps:
     commands:
       # Hermetic: builds synthetic request trees in a temp dir, no NAS and no
       # network. The real archive is checked by a human with `--archive`.
+      - apt-get update && apt-get install -y --no-install-recommends pkg-config libssl-dev libbsd-dev uuid-dev
       - cargo run --locked --quiet -- contract --fixture
 
   - label: ":male-doctor: Smoke test image (runs and exits 0)"

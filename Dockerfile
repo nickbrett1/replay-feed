@@ -7,6 +7,11 @@
 
 FROM rust:1-slim AS build
 WORKDIR /app
+# rusteron/openssl-sys need pkg-config + OpenSSL headers at build time; the
+# Aeron C libraries link against libbsd/libuuid.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends pkg-config libssl-dev libbsd-dev uuid-dev \
+    && rm -rf /var/lib/apt/lists/*
 COPY Cargo.toml Cargo.lock* ./
 RUN mkdir -p src && echo 'fn main() {}' > src/main.rs \
     && cargo fetch \
@@ -16,6 +21,10 @@ RUN cargo build --release
 
 FROM rust:1-slim
 WORKDIR /app
+# Shared libraries the Aeron C client links against at runtime.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libbsd0 libuuid1 \
+    && rm -rf /var/lib/apt/lists/*
 # Link the GHCR container package to its GitHub repo on push. GHCR auto-links
 # the package to nickbrett1/replay-feed so it inherits the repo's access
 # (public repo -> public package; no manual visibility step).
