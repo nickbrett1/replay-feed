@@ -8,7 +8,13 @@
 //! registry checksum into Cargo.lock by hand. A handful of `extern "C"`
 //! declarations is cheaper, and it keeps the lockfile honest.
 
+mod analyze;
+mod artifacts;
+mod consumer;
 mod contract;
+mod pacer;
+mod producer;
+mod walker;
 
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
@@ -804,8 +810,12 @@ fn main() {
     // The archive contract checker (§4.5, build step §9.1) is a subcommand, so
     // the probe's existing flag surface is untouched.
     let argv: Vec<String> = std::env::args().skip(1).collect();
-    if argv.first().map(String::as_str) == Some("contract") {
-        exit(contract::run(&argv[1..]));
+    match argv.first().map(String::as_str) {
+        Some("contract") => exit(contract::run(&argv[1..])),
+        Some("producer") => exit(producer::run(&argv[1..])),
+        Some("consumer") => exit(consumer::run(&argv[1..])),
+        Some("analyze") => exit(analyze::run(&argv[1..])),
+        _ => {}
     }
 
     let a = parse_args();

@@ -13,3 +13,6 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # §4.5 term 5's integrity half: verify manifest.files[].hash (sha256).
 sha2 = "0.10"
+# §2.1 / §8.0 fixed decision: Aeron transport, precompiled static C libraries.
+rusteron-client = { version = "0.3.8", features = ["static", "precompile"] }
+rusteron-media-driver = { version = "0.3.8", features = ["static", "precompile"] }
