@@ -17,6 +17,8 @@ RUN mkdir -p src && echo 'fn main() {}' > src/main.rs \
     && cargo fetch \
     && rm -rf src
 COPY src ./src
+# App icons are embedded into the console binary via include_bytes!.
+COPY assets ./assets
 RUN cargo build --release
 
 FROM rust:1-slim
