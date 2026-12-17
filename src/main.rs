@@ -10,6 +10,7 @@
 
 mod analyze;
 mod artifacts;
+mod console;
 mod consumer;
 mod contract;
 mod pacer;
@@ -815,6 +816,7 @@ fn main() {
         Some("producer") => exit(producer::run(&argv[1..])),
         Some("consumer") => exit(consumer::run(&argv[1..])),
         Some("analyze") => exit(analyze::run(&argv[1..])),
+        Some("console") => exit(console::run(&argv[1..])),
         _ => {}
     }
 

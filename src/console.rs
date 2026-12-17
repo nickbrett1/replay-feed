@@ -1,0 +1,2034 @@
+//! replay-console: the web front door on ryzen (replay-feed web design).
+//!
+//! A small server-rendered HTML server in the same binary: browse the datasets
+//! under `<datasets-root>`, read/write the run history under `<runs-dir>`, and
+//! start a replay by asking the host Docker daemon (over its unix socket) to
+//! run two containers from the same image — consumer on cpu 9, producer on
+//! cpu 5 — sharing `aeron:ipc` via `--ipc host`.
+//!
+//! No new dependencies: HTTP server and Docker API client are small std-only
+//! implementations, so the replay binary's dependency surface stays unchanged.
+
+use std::collections::BTreeMap;
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use dbn::decode::{DbnMetadata, DecodeRecord, DynDecoder};
+use dbn::{MboMsg, VersionUpgradePolicy};
+use serde_json::{json, Value};
+
+use crate::analyze::ensure_analysis;
+use crate::artifacts::{read_run_json, CONSUMER_JSONL, METRICS_JSONL, PRODUCER_JSONL, RUN_JSON};
+
+const USAGE: &str = "\
+replay-feed console [options]
+
+Starts the replay-console web server (datasets, runs, run detail, start a run).
+
+  --bind <addr:port>           default 0.0.0.0:8840
+  --datasets-root <dir>        datasets as seen by the console, default /datasets
+  --runs-dir <dir>             run artifacts as seen by the console, default /runs
+  --host-datasets <dir>        host path bind-mounted for replay containers, default /srv/datasets
+  --host-runs <dir>            host path of the run artifacts, default /srv/appdata/replay-feed/runs
+  --image <image>              replay image (local daemon), default ghcr.io/nickbrett1/replay-feed:latest
+  --docker-socket <path>       default /var/run/docker.sock
+  --help
+";
+
+const APPLE_TOUCH_ICON: &[u8] = include_bytes!("../assets/apple-touch-icon.png");
+const ICON_192: &[u8] = include_bytes!("../assets/icon-192.png");
+const ICON_512: &[u8] = include_bytes!("../assets/icon-512.png");
+
+struct Config {
+    bind: String,
+    datasets_root: PathBuf,
+    runs_dir: PathBuf,
+    host_datasets: PathBuf,
+    host_runs: PathBuf,
+    image: String,
+    docker_socket: PathBuf,
+}
+
+fn parse_args(argv: &[String]) -> Result<Config, String> {
+    if argv.iter().any(|a| a == "--help" || a == "-h") {
+        println!("{USAGE}");
+        std::process::exit(0);
+    }
+    let mut cfg = Config {
+        bind: "0.0.0.0:8840".to_string(),
+        datasets_root: PathBuf::from("/datasets"),
+        runs_dir: PathBuf::from("/runs"),
+        host_datasets: PathBuf::from("/srv/datasets"),
+        host_runs: PathBuf::from("/srv/appdata/replay-feed/runs"),
+        image: "ghcr.io/nickbrett1/replay-feed:latest".to_string(),
+        docker_socket: PathBuf::from("/var/run/docker.sock"),
+    };
+    let mut i = 0;
+    while i < argv.len() {
+        let key = argv[i].clone();
+        let val = |i: &mut usize| -> Result<String, String> {
+            *i += 1;
+            argv.get(*i)
+                .cloned()
+                .ok_or_else(|| format!("{key} needs a value"))
+        };
+        match key.as_str() {
+            "--bind" => cfg.bind = val(&mut i)?,
+            "--datasets-root" => cfg.datasets_root = PathBuf::from(val(&mut i)?),
+            "--runs-dir" => cfg.runs_dir = PathBuf::from(val(&mut i)?),
+            "--host-datasets" => cfg.host_datasets = PathBuf::from(val(&mut i)?),
+            "--host-runs" => cfg.host_runs = PathBuf::from(val(&mut i)?),
+            "--image" => cfg.image = val(&mut i)?,
+            "--docker-socket" => cfg.docker_socket = PathBuf::from(val(&mut i)?),
+            other => return Err(format!("unknown argument {other}")),
+        }
+        i += 1;
+    }
+    Ok(cfg)
+}
+
+#[derive(Clone)]
+struct DatasetInfo {
+    rel: String,
+    size: u64,
+    valid: bool,
+    error: Option<String>,
+    dataset: String,
+    schema: String,
+    file_date: Option<String>,
+    header_date: Option<String>,
+    date_mismatch: bool,
+    symbols: Vec<String>,
+    start_ns: u64,
+    end_ns: Option<u64>,
+    records: Option<u64>,
+    recommended: bool,
+}
+
+struct App {
+    cfg: Config,
+    live: Mutex<Option<String>>,
+    datasets_cache: Mutex<HashMap<String, (u64, u64, DatasetInfo)>>,
+}
+
+pub fn run(argv: &[String]) -> i32 {
+    let cfg = match parse_args(argv) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 2;
+        }
+    };
+    if let Err(e) = fs::create_dir_all(&cfg.runs_dir) {
+        eprintln!(
+            "error: cannot create runs dir {}: {e}",
+            cfg.runs_dir.display()
+        );
+        return 1;
+    }
+    let app = Arc::new(App {
+        cfg,
+        live: Mutex::new(None),
+        datasets_cache: Mutex::new(HashMap::new()),
+    });
+    let listener = match TcpListener::bind(&app.cfg.bind) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("error: cannot bind {}: {e}", app.cfg.bind);
+            return 1;
+        }
+    };
+    eprintln!(
+        "replay-console listening on http://{} (datasets {}, runs {})",
+        app.cfg.bind,
+        app.cfg.datasets_root.display(),
+        app.cfg.runs_dir.display()
+    );
+    for conn in listener.incoming() {
+        match conn {
+            Ok(stream) => {
+                let app = Arc::clone(&app);
+                std::thread::spawn(move || {
+                    if let Err(e) = handle_conn(&app, stream) {
+                        eprintln!("console request error: {e}");
+                    }
+                });
+            }
+            Err(e) => eprintln!("accept error: {e}"),
+        }
+    }
+    0
+}
+
+// ---------------------------------------------------------------------------
+// Minimal HTTP/1.1 server side
+// ---------------------------------------------------------------------------
+
+struct Request {
+    method: String,
+    path: String,
+    query: BTreeMap<String, String>,
+    form: BTreeMap<String, String>,
+}
+
+struct Response {
+    status: u16,
+    content_type: String,
+    body: Vec<u8>,
+    extra: Vec<(String, String)>,
+}
+
+impl Response {
+    fn html(status: u16, body: String) -> Self {
+        Self {
+            status,
+            content_type: "text/html; charset=utf-8".to_string(),
+            body: body.into_bytes(),
+            extra: Vec::new(),
+        }
+    }
+    fn json(status: u16, v: &Value) -> Self {
+        Self {
+            status,
+            content_type: "application/json".to_string(),
+            body: serde_json::to_vec(v).unwrap_or_else(|_| b"{}".to_vec()),
+            extra: Vec::new(),
+        }
+    }
+    fn redirect(location: &str) -> Self {
+        Self {
+            status: 303,
+            content_type: "text/plain; charset=utf-8".to_string(),
+            body: Vec::new(),
+            extra: vec![("Location".to_string(), location.to_string())],
+        }
+    }
+    fn bytes(status: u16, content_type: &str, body: &[u8]) -> Self {
+        Self {
+            status,
+            content_type: content_type.to_string(),
+            body: body.to_vec(),
+            extra: Vec::new(),
+        }
+    }
+}
+
+fn status_text(code: u16) -> &'static str {
+    match code {
+        200 => "OK",
+        303 => "See Other",
+        400 => "Bad Request",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        409 => "Conflict",
+        500 => "Internal Server Error",
+        _ => "OK",
+    }
+}
+
+fn read_request(stream: &mut TcpStream) -> Result<Request, String> {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+    let mut buf: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let header_end;
+    loop {
+        let n = stream.read(&mut chunk).map_err(|e| format!("read: {e}"))?;
+        if n == 0 {
+            return Err("eof before headers".to_string());
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = find_header_end(&buf) {
+            header_end = pos;
+            break;
+        }
+        if buf.len() > 128 * 1024 {
+            return Err("headers too large".to_string());
+        }
+    }
+    let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+    let mut lines = head.split("\r\n");
+    let req_line = lines.next().ok_or("empty request")?;
+    let mut parts = req_line.split_whitespace();
+    let method = parts.next().unwrap_or("").to_string();
+    let target = parts.next().unwrap_or("/").to_string();
+    let mut content_length = 0usize;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                content_length = v.trim().parse::<usize>().unwrap_or(0);
+            }
+        }
+    }
+    if content_length > 256 * 1024 {
+        return Err("body too large".to_string());
+    }
+    let body_start = header_end + 4;
+    let mut body: Vec<u8> = buf[body_start.min(buf.len())..].to_vec();
+    while body.len() < content_length {
+        let n = stream.read(&mut chunk).map_err(|e| format!("read: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        body.extend_from_slice(&chunk[..n]);
+    }
+    body.truncate(content_length);
+    let (path, query_str) = match target.split_once('?') {
+        Some((p, q)) => (p.to_string(), q),
+        None => (target.clone(), ""),
+    };
+    let query = parse_urlencoded(query_str);
+    let form = if method == "POST" {
+        parse_urlencoded(&String::from_utf8_lossy(&body))
+    } else {
+        BTreeMap::new()
+    };
+    Ok(Request {
+        method,
+        path,
+        query,
+        form,
+    })
+}
+
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+fn parse_urlencoded(s: &str) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for pair in s.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = match pair.split_once('=') {
+            Some((k, v)) => (k, v),
+            None => (pair, ""),
+        };
+        out.insert(url_decode(k), url_decode(v));
+    }
+    out
+}
+
+fn url_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < b.len() => {
+                let hex = std::str::from_utf8(&b[i + 1..i + 3]).unwrap_or("");
+                if let Ok(v) = u8::from_str_radix(hex, 16) {
+                    out.push(v);
+                    i += 3;
+                } else {
+                    out.push(b'%');
+                    i += 1;
+                }
+            }
+            c => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+fn url_encode(s: &str) -> String {
+    let mut out = String::new();
+    for &b in s.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+fn handle_conn(app: &Arc<App>, mut stream: TcpStream) -> Result<(), String> {
+    let req = read_request(&mut stream)?;
+    let resp = route(app, &req);
+    let reason = status_text(resp.status);
+    let mut head = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
+        resp.status,
+        reason,
+        resp.content_type,
+        resp.body.len()
+    );
+    for (k, v) in &resp.extra {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    head.push_str("\r\n");
+    stream
+        .write_all(head.as_bytes())
+        .map_err(|e| format!("write: {e}"))?;
+    stream
+        .write_all(&resp.body)
+        .map_err(|e| format!("write: {e}"))?;
+    let _ = stream.flush();
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Routing and pages
+// ---------------------------------------------------------------------------
+
+fn route(app: &Arc<App>, req: &Request) -> Response {
+    match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/") => Response::redirect("/datasets"),
+        ("GET", "/healthz") => {
+            let live = app.live.lock().map(|g| g.clone()).unwrap_or(None);
+            let runs = list_runs(app).len();
+            Response::json(
+                200,
+                &json!({
+                    "status": "ok",
+                    "service": "replay-console",
+                    "runs": runs,
+                    "live_run": live,
+                }),
+            )
+        }
+        ("GET", "/apple-touch-icon.png") | ("GET", "/apple-touch-icon-precomposed.png") => {
+            Response::bytes(200, "image/png", APPLE_TOUCH_ICON)
+        }
+        ("GET", "/icon-192.png") => Response::bytes(200, "image/png", ICON_192),
+        ("GET", "/icon-512.png") => Response::bytes(200, "image/png", ICON_512),
+        ("GET", "/favicon.ico") | ("GET", "/favicon.png") => {
+            Response::bytes(200, "image/png", ICON_192)
+        }
+        ("GET", "/manifest.webmanifest") => {
+            let manifest = json!({
+                "name": "Replay Console",
+                "short_name": "Replay",
+                "display": "standalone",
+                "background_color": "#0b2545",
+                "theme_color": "#0b2545",
+                "start_url": "/datasets",
+                "icons": [
+                    {"src": "/icon-192.png", "sizes": "192x192", "type": "image/png"},
+                    {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png"}
+                ]
+            });
+            Response {
+                status: 200,
+                content_type: "application/manifest+json".to_string(),
+                body: serde_json::to_vec(&manifest).unwrap_or_default(),
+                extra: Vec::new(),
+            }
+        }
+        ("GET", "/datasets") => page_datasets(app),
+        ("GET", "/new") => page_new(app, &req.query),
+        ("POST", "/runs") => match start_run(app, &req.form) {
+            Ok(run_id) => Response::redirect(&format!("/runs/{run_id}")),
+            Err(e) => {
+                let body = format!(
+                    "<div class=\"notice error\"><strong>Could not start run:</strong> {}</div>
+                     <p><a href=\"/datasets\">← back to datasets</a></p>",
+                    esc(&e)
+                );
+                Response::html(409, page("Run not started", "datasets", &body))
+            }
+        },
+        ("GET", "/runs") => page_runs(app, &req.query),
+        ("GET", p) if p.starts_with("/runs/") => {
+            let rest = &p["/runs/".len()..];
+            if let Some((run_id, artifact)) = rest.split_once("/artifact/") {
+                if is_safe_run_id(run_id) && is_artifact_name(artifact) {
+                    return serve_artifact(app, run_id, artifact);
+                }
+                return not_found();
+            }
+            if is_safe_run_id(rest) {
+                page_run_detail(app, rest)
+            } else {
+                not_found()
+            }
+        }
+        _ => not_found(),
+    }
+}
+
+fn not_found() -> Response {
+    Response::html(
+        404,
+        page(
+            "Not found",
+            "",
+            "<div class=\"notice error\">Not found. <a href=\"/datasets\">Datasets</a> · <a href=\"/runs\">Runs</a></div>",
+        ),
+    )
+}
+
+fn esc(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn page(title: &str, active: &str, body: &str) -> String {
+    let nav = |href: &str, label: &str, key: &str| {
+        if active == key {
+            format!("<a class=\"active\" href=\"{href}\">{label}</a>")
+        } else {
+            format!("<a href=\"{href}\">{label}</a>")
+        }
+    };
+    format!(
+        "<!doctype html>\n<html lang=\"en\"><head>\n<meta charset=\"utf-8\">\n\
+         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
+         <meta name=\"apple-mobile-web-app-capable\" content=\"yes\">\n\
+         <meta name=\"apple-mobile-web-app-title\" content=\"Replay\">\n\
+         <meta name=\"apple-mobile-web-app-status-bar-style\" content=\"black-translucent\">\n\
+         <meta name=\"theme-color\" content=\"#0b2545\">\n\
+         <link rel=\"apple-touch-icon\" sizes=\"180x180\" href=\"/apple-touch-icon.png\">\n\
+         <link rel=\"icon\" type=\"image/png\" href=\"/icon-192.png\">\n\
+         <link rel=\"manifest\" href=\"/manifest.webmanifest\">\n\
+         <title>{title} · replay-console</title>\n\
+         <style>\n{style}\n</style></head>\n<body>\n\
+         <header><div class=\"brand\"><img src=\"/icon-192.png\" alt=\"\"><span>replay-console</span></div>\
+         <nav>{datasets}{runs}{new}</nav></header>\n<main>{body}</main>\n\
+         <footer>replay-feed · ryzen</footer>\n</body></html>",
+        title = esc(title),
+        style = CSS,
+        datasets = nav("/datasets", "Datasets", "datasets"),
+        runs = nav("/runs", "Runs", "runs"),
+        new = nav("/new", "New run", "new"),
+        body = body,
+    )
+}
+
+const CSS: &str = r#"
+:root{color-scheme:dark}
+*{box-sizing:border-box}
+body{margin:0;background:#08182b;color:#dbe7f3;font:15px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif}
+header{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 20px;background:#0b2545;border-bottom:1px solid #1c3f63;position:sticky;top:0;z-index:2;flex-wrap:wrap}
+.brand{display:flex;align-items:center;gap:10px;font-weight:700;letter-spacing:.02em}
+.brand img{width:28px;height:28px;border-radius:7px}
+nav a{color:#9fc4e0;text-decoration:none;margin-left:14px;padding:6px 10px;border-radius:8px;font-weight:600}
+nav a.active,nav a:hover{background:#12395f;color:#fff}
+main{max-width:1180px;margin:0 auto;padding:22px 18px 48px}
+h1{font-size:1.45rem;margin:0 0 14px}
+h2{font-size:1.05rem;margin:26px 0 10px;color:#9fc4e0;text-transform:uppercase;letter-spacing:.06em}
+a{color:#58c7f2}
+table{width:100%;border-collapse:collapse;background:#0d2238;border:1px solid #1c3f63;border-radius:10px;overflow:hidden}
+th,td{padding:9px 10px;text-align:left;border-bottom:1px solid #16324f;vertical-align:top}
+th{background:#102a44;color:#9fc4e0;font-size:.8rem;text-transform:uppercase;letter-spacing:.05em}
+tr:last-child td{border-bottom:none}
+tr:hover td{background:#0f2943}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.85rem}
+.muted{color:#7d9ab5}
+.wrap{overflow-x:auto}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px;margin:14px 0}
+.card{background:#0d2238;border:1px solid #1c3f63;border-radius:12px;padding:14px}
+.card .k{font-size:.75rem;color:#8fb3cf;text-transform:uppercase;letter-spacing:.06em}
+.card .v{font-size:1.35rem;font-weight:700;margin-top:5px;color:#fff}
+.card .s{font-size:.78rem;color:#8fb3cf;margin-top:4px}
+.badge{display:inline-block;padding:2px 8px;border-radius:999px;font-size:.75rem;font-weight:700}
+.complete{background:#0f5132;color:#a7f3c4}
+.running,.starting{background:#1f4f7a;color:#bfe4ff}
+.failed,.aborted{background:#6b1d24;color:#ffc9ce}
+.notice{padding:12px 14px;border-radius:10px;margin:12px 0;background:#12395f}
+.notice.error{background:#5c1a20;color:#ffd7da}
+form label{display:block;margin:12px 0 4px;color:#9fc4e0;font-weight:600}
+input,select,button{font:inherit}
+input[type=text],input[type=number],select{width:100%;max-width:460px;padding:9px 11px;border-radius:8px;border:1px solid #2a537d;background:#0b2035;color:#e8f1fb}
+button,.btn{display:inline-block;margin-top:16px;padding:9px 16px;border-radius:8px;border:none;background:#1e88c9;color:#fff;font-weight:700;cursor:pointer;text-decoration:none}
+button:hover,.btn:hover{background:#2a9adf}
+dl{display:grid;grid-template-columns:max-content 1fr;gap:6px 18px;margin:0}
+dt{color:#8fb3cf}
+dd{margin:0;word-break:break-word}
+footer{text-align:center;color:#587a96;font-size:.78rem;padding:24px}
+@media (max-width:700px){th,td{padding:7px 7px;font-size:.86rem}main{padding:14px 10px 36px}}
+"#;
+
+// ---------------------------------------------------------------------------
+// Datasets
+// ---------------------------------------------------------------------------
+
+fn walk_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    let mut entries: Vec<_> = rd.filter_map(|e| e.ok()).collect();
+    entries.sort_by_key(|e| e.path());
+    for e in entries {
+        let p = e.path();
+        if let Ok(ft) = e.file_type() {
+            if ft.is_dir() {
+                walk_files(&p, out);
+            } else if ft.is_file() {
+                out.push(p);
+            }
+        }
+    }
+}
+
+fn dataset_info(app: &Arc<App>, path: &Path, rel: &str) -> DatasetInfo {
+    let meta = fs::metadata(path);
+    let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+    let mtime = meta
+        .as_ref()
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if let Ok(cache) = app.datasets_cache.lock() {
+        if let Some((s, m, info)) = cache.get(rel) {
+            if *s == size && *m == mtime {
+                return info.clone();
+            }
+        }
+    }
+    let info = inspect_dataset(path, rel, size);
+    if let Ok(mut cache) = app.datasets_cache.lock() {
+        cache.insert(rel.to_string(), (size, mtime, info.clone()));
+    }
+    info
+}
+
+fn inspect_dataset(path: &Path, rel: &str, size: u64) -> DatasetInfo {
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_string();
+    let file_date = extract_date(&file_name);
+    let mut info = DatasetInfo {
+        rel: rel.to_string(),
+        size,
+        valid: false,
+        error: None,
+        dataset: String::new(),
+        schema: String::new(),
+        file_date,
+        header_date: None,
+        date_mismatch: false,
+        symbols: Vec::new(),
+        start_ns: 0,
+        end_ns: None,
+        records: None,
+        recommended: file_name == "xnas-itch-20230914.mbo.dbn.zst",
+    };
+    let open = File::open(path).and_then(|f| {
+        DynDecoder::new_inferred(f, VersionUpgradePolicy::AsIs)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    });
+    let mut decoder = match open {
+        Ok(d) => d,
+        Err(e) => {
+            info.error = Some(format!("not a valid DBN file: {e}"));
+            return info;
+        }
+    };
+    {
+        let md = decoder.metadata();
+        info.dataset = md.dataset.clone();
+        info.schema = md
+            .schema
+            .map(|s| s.as_str().to_string())
+            .unwrap_or_else(|| "unknown".to_string());
+        info.start_ns = md.start;
+        info.end_ns = md.end.map(|v| v.get());
+        info.header_date = Some(utc_date_from_ns(md.start));
+        info.date_mismatch = info
+            .file_date
+            .as_deref()
+            .zip(info.header_date.as_deref())
+            .is_some_and(|(a, b)| a != b);
+        let mut syms: Vec<String> = md.symbols.clone();
+        for m in &md.mappings {
+            if !syms.contains(&m.raw_symbol) {
+                syms.push(m.raw_symbol.clone());
+            }
+        }
+        for iv in &md.intervals {
+            if !syms.contains(&iv.stype_in_symbol) {
+                syms.push(iv.stype_in_symbol.clone());
+            }
+        }
+        info.symbols = syms;
+    }
+    // Count records only for reasonably small files; a 7 GB file must not be
+    // decoded on page load. Metadata gives the span for large files.
+    if size <= 64 * 1024 * 1024 {
+        let mut count: u64 = 0;
+        loop {
+            match decoder.decode_record::<MboMsg>() {
+                Ok(Some(_)) => count += 1,
+                Ok(None) => break,
+                Err(e) => {
+                    info.error = Some(format!("decode error after {count} records: {e}"));
+                    return info;
+                }
+            }
+        }
+        info.records = Some(count);
+    }
+    info.valid = true;
+    info
+}
+
+fn extract_date(name: &str) -> Option<String> {
+    let b = name.as_bytes();
+    for i in 0..b.len().saturating_sub(7) {
+        let seg = &b[i..i + 8];
+        if seg.iter().all(|c| c.is_ascii_digit()) {
+            // require boundary so an arbitrary digit run is not taken
+            let before_ok = i == 0 || !b[i - 1].is_ascii_digit();
+            let after_ok = i + 8 == b.len() || !b[i + 8].is_ascii_digit();
+            if before_ok && after_ok {
+                return Some(name[i..i + 8].to_string());
+            }
+        }
+    }
+    None
+}
+
+fn list_datasets(app: &Arc<App>) -> Vec<DatasetInfo> {
+    let mut files = Vec::new();
+    walk_files(&app.cfg.datasets_root, &mut files);
+    let mut out = Vec::new();
+    for p in files {
+        let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !(name.ends_with(".dbn.zst") || name.ends_with(".dbn")) {
+            continue;
+        }
+        let Ok(rel) = p.strip_prefix(&app.cfg.datasets_root) else {
+            continue;
+        };
+        let rel = rel.to_string_lossy().replace('\\', "/");
+        out.push(dataset_info(app, &p, &rel));
+    }
+    out.sort_by(|a, b| a.rel.cmp(&b.rel));
+    out
+}
+
+fn page_datasets(app: &Arc<App>) -> Response {
+    let datasets = list_datasets(app);
+    let runs = list_runs(app);
+    let mut rows = String::new();
+    for d in &datasets {
+        let last_run = runs
+            .iter()
+            .find(|r| {
+                r.params_file
+                    .as_deref()
+                    .map(|f| f.trim_start_matches("/datasets/").trim_start_matches('/') == d.rel)
+                    .unwrap_or(false)
+            })
+            .map(|r| {
+                format!(
+                    "<a href=\"/runs/{}\">{}</a> <span class=\"muted\">{}</span>",
+                    esc(&r.id),
+                    esc(&r.id),
+                    esc(&r.status)
+                )
+            })
+            .unwrap_or_else(|| "<span class=\"muted\">none</span>".to_string());
+        let dataset_cell = if d.valid {
+            format!(
+                "{}<div class=\"muted mono\">{}</div>{}{}",
+                esc(&d.dataset),
+                esc(&d.schema),
+                if d.recommended {
+                    " <span class=\"badge running\">recommended first file</span>"
+                } else {
+                    ""
+                },
+                if d.date_mismatch {
+                    " <span class=\"badge failed\">date mismatch</span>"
+                } else {
+                    ""
+                }
+            )
+        } else {
+            format!(
+                "<span class=\"badge failed\">not a valid DBN file</span><div class=\"muted\">{}</div>",
+                esc(d.error.as_deref().unwrap_or(""))
+            )
+        };
+        let date_cell = match (&d.file_date, &d.header_date) {
+            (Some(f), Some(h)) if f != h => {
+                format!(
+                    "{} <span class=\"muted\">(header {})</span>",
+                    esc(f),
+                    esc(h)
+                )
+            }
+            (Some(f), _) => esc(f),
+            (None, Some(h)) => esc(h),
+            _ => "—".to_string(),
+        };
+        let symbols_cell = if !d.valid || d.symbols.is_empty() {
+            "—".to_string()
+        } else {
+            let few: Vec<String> = d.symbols.iter().take(4).cloned().collect();
+            format!(
+                "{} <span class=\"muted\">({})</span>",
+                esc(&few.join(", ")),
+                d.symbols.len()
+            )
+        };
+        let span_cell = if d.valid {
+            format!(
+                "{} → {}",
+                fmt_utc_ns(d.start_ns),
+                d.end_ns.map(fmt_utc_ns).unwrap_or_else(|| "?".to_string())
+            )
+        } else {
+            "—".to_string()
+        };
+        let records_cell = match d.records {
+            Some(n) => n.to_string(),
+            None if d.valid => "<span class=\"muted\">large file</span>".to_string(),
+            None => "—".to_string(),
+        };
+        let action = if d.valid {
+            format!(
+                "<a class=\"btn\" style=\"margin-top:0;padding:5px 10px\" href=\"/new?file={}\">Run…</a>",
+                url_encode(&d.rel)
+            )
+        } else {
+            String::new()
+        };
+        rows.push_str(&format!(
+            "<tr><td>{dataset_cell}</td><td>{date_cell}</td><td>{symbols_cell}</td>\
+             <td class=\"mono\">{records_cell}</td><td class=\"mono\">{span_cell}</td>\
+             <td class=\"mono\">{}</td><td class=\"mono\">{}</td><td>{last_run}</td><td>{action}</td></tr>",
+            human_size(d.size),
+            esc(&d.rel)
+        ));
+    }
+    if datasets.is_empty() {
+        rows = format!(
+            "<tr><td colspan=\"9\" class=\"muted\">No .dbn.zst files under {}</td></tr>",
+            esc(&app.cfg.datasets_root.display().to_string())
+        );
+    }
+    let body = format!(
+        "<h1>Datasets</h1><p class=\"muted\">DBN headers read from <span class=\"mono\">{}</span> (read-only). {} file(s).</p>\
+         <div class=\"wrap\"><table><thead><tr><th>Dataset / schema</th><th>Date</th><th>Symbols</th>\
+         <th>Records</th><th>ts_event span (UTC)</th><th>Size</th><th>Path</th><th>Last run</th><th></th></tr></thead>\
+         <tbody>{rows}</tbody></table></div>",
+        esc(&app.cfg.datasets_root.display().to_string()),
+        datasets.len()
+    );
+    Response::html(200, page("Datasets", "datasets", &body))
+}
+
+fn human_size(n: u64) -> String {
+    if n < 1024 {
+        format!("{n} B")
+    } else if n < 1024 * 1024 {
+        format!("{:.1} KiB", n as f64 / 1024.0)
+    } else if n < 1024 * 1024 * 1024 {
+        format!("{:.1} MiB", n as f64 / 1024.0 / 1024.0)
+    } else {
+        format!("{:.2} GiB", n as f64 / 1024.0 / 1024.0 / 1024.0)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// New run form + start
+// ---------------------------------------------------------------------------
+
+fn page_new(app: &Arc<App>, query: &BTreeMap<String, String>) -> Response {
+    let selected = query.get("file").cloned().unwrap_or_default();
+    let datasets = list_datasets(app);
+    let mut options = String::new();
+    for d in datasets.iter().filter(|d| d.valid) {
+        let sel = if d.rel == selected { " selected" } else { "" };
+        options.push_str(&format!(
+            "<option value=\"{}\"{}>{} — {} ({} records, {})</option>",
+            esc(&d.rel),
+            sel,
+            esc(&d.rel),
+            esc(&d.dataset),
+            d.records
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "?".to_string()),
+            human_size(d.size)
+        ));
+    }
+    let live = app.live.lock().ok().and_then(|g| g.clone());
+    let notice = match live {
+        Some(id) => format!(
+            "<div class=\"notice\">A run is live: <a href=\"/runs/{0}\">{0}</a>. One run at a time.</div>",
+            esc(&id)
+        ),
+        None => String::new(),
+    };
+    let body = format!(
+        "<h1>New replay run</h1>{notice}\
+         <form method=\"post\" action=\"/runs\">\
+         <label for=\"file\">Dataset file</label>\
+         <select id=\"file\" name=\"file\" required>{options}</select>\
+         <label for=\"speed\">Speed</label>\
+         <select id=\"speed\" name=\"speed\">\
+         <option value=\"1\">1× (realtime)</option>\
+         <option value=\"10\">10×</option>\
+         <option value=\"100\">100×</option>\
+         <option value=\"1000\">1000×</option>\
+         <option value=\"inf\">unpaced (∞, max throughput)</option>\
+         </select>\
+         <label for=\"timestamp\">Pacing timestamp</label>\
+         <select id=\"timestamp\" name=\"timestamp\"><option value=\"ts_event\">ts_event (default)</option><option value=\"ts_recv\">ts_recv</option></select>\
+         <label for=\"start_seq\">Start seq (optional)</label>\
+         <input type=\"number\" id=\"start_seq\" name=\"start_seq\" min=\"0\" placeholder=\"0\">\
+         <label for=\"max_records\">Max records (optional)</label>\
+         <input type=\"number\" id=\"max_records\" name=\"max_records\" min=\"1\" placeholder=\"all\">\
+         <p class=\"muted\">Fixed flags: producer on cpu 5, consumer on cpu 9, aeron:ipc stream 1001, \
+         --ipc host, --shm-size 2g, --cap-add SYS_NICE, --ulimit rtprio=80, --timer-slack-ns 1000.</p>\
+         <button type=\"submit\">Start replay</button>\
+         </form>"
+    );
+    Response::html(200, page("New run", "new", &body))
+}
+
+fn is_safe_run_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+        && !s.contains("..")
+}
+
+fn is_artifact_name(s: &str) -> bool {
+    matches!(
+        s,
+        RUN_JSON | METRICS_JSONL | PRODUCER_JSONL | CONSUMER_JSONL
+    )
+}
+
+fn slugify(s: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for c in s.chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    if out.is_empty() {
+        "dataset".to_string()
+    } else {
+        out
+    }
+}
+
+fn sanitize_speed(raw: &str) -> Result<(String, String), String> {
+    let s = raw.trim();
+    if s.is_empty() || s == "1" {
+        return Ok(("1".to_string(), "1x".to_string()));
+    }
+    if s == "inf" || s == "unpaced" || s == "∞" {
+        return Ok(("inf".to_string(), "inf".to_string()));
+    }
+    let v: f64 = s.parse().map_err(|_| "speed must be a number or inf")?;
+    if !v.is_finite() || v <= 0.0 || v > 1_000_000.0 {
+        return Err("speed must be > 0 and <= 1000000, or inf".to_string());
+    }
+    let label = if (v - v.round()).abs() < 1e-9 {
+        format!("{}x", v.round() as u64)
+    } else {
+        format!("{}x", s)
+    };
+    Ok((s.to_string(), label))
+}
+
+fn start_run(app: &Arc<App>, form: &BTreeMap<String, String>) -> Result<String, String> {
+    let rel_raw = form
+        .get("file")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .ok_or("no dataset file selected")?;
+    if rel_raw.contains("..") || rel_raw.starts_with('/') {
+        return Err("invalid dataset path".to_string());
+    }
+    let datas_root_canon = fs::canonicalize(&app.cfg.datasets_root)
+        .map_err(|e| format!("datasets root {}: {e}", app.cfg.datasets_root.display()))?;
+    let abs = fs::canonicalize(app.cfg.datasets_root.join(rel_raw))
+        .map_err(|e| format!("dataset file {rel_raw}: {e}"))?;
+    if !abs.starts_with(&datas_root_canon) {
+        return Err("dataset path is outside the datasets root".to_string());
+    }
+    let fname = abs
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_string();
+    if !(fname.ends_with(".dbn.zst") || fname.ends_with(".dbn")) {
+        return Err("selected file is not a .dbn.zst file".to_string());
+    }
+    let rel = abs
+        .strip_prefix(&datas_root_canon)
+        .map_err(|_| "dataset path is outside the datasets root".to_string())?
+        .to_string_lossy()
+        .replace('\\', "/");
+
+    let (speed_arg, speed_label) =
+        sanitize_speed(form.get("speed").map(String::as_str).unwrap_or("1"))?;
+    let timestamp = form
+        .get("timestamp")
+        .map(String::as_str)
+        .unwrap_or("ts_event");
+    if timestamp != "ts_event" && timestamp != "ts_recv" {
+        return Err("timestamp must be ts_event or ts_recv".to_string());
+    }
+    let parse_opt_u64 = |key: &str| -> Result<Option<u64>, String> {
+        match form.get(key).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            None => Ok(None),
+            Some(s) => s
+                .parse::<u64>()
+                .map(Some)
+                .map_err(|_| format!("{key} must be a non-negative integer")),
+        }
+    };
+    let start_seq = parse_opt_u64("start_seq")?.unwrap_or(0);
+    let max_records = parse_opt_u64("max_records")?;
+
+    // One run at a time: in-memory live lock plus any run.json still running.
+    let mut live_guard = app.live.lock().map_err(|_| "lock poisoned")?;
+    if let Some(id) = live_guard.clone() {
+        return Err(format!("a run is live ({id}) — wait or stop it"));
+    }
+    for r in list_runs(app) {
+        if r.status == "running" || r.status == "starting" {
+            return Err(format!("a run is live ({}) — wait or stop it", r.id));
+        }
+    }
+
+    let ts = utc_stamp_now();
+    let slug = slugify(fname.trim_end_matches(".dbn.zst").trim_end_matches(".dbn"));
+    let mut run_id = format!("{ts}-{slug}-{speed_label}");
+    let mut run_dir = app.cfg.runs_dir.join(&run_id);
+    let mut n = 2;
+    while run_dir.exists() {
+        run_id = format!("{ts}-{slug}-{speed_label}-{n}");
+        run_dir = app.cfg.runs_dir.join(&run_id);
+        n += 1;
+    }
+    if !is_safe_run_id(&run_id) {
+        return Err("could not derive a safe run id".to_string());
+    }
+    fs::create_dir_all(&run_dir)
+        .map_err(|e| format!("creating run dir {}: {e}", run_dir.display()))?;
+    *live_guard = Some(run_id.clone());
+
+    let outcome = (|| -> Result<(), String> {
+        let docker = Docker::new(app.cfg.docker_socket.clone());
+        let image_id = docker.image_id(&app.cfg.image).ok_or_else(|| {
+            format!(
+                "image {} is not present locally on the Docker daemon",
+                app.cfg.image
+            )
+        })?;
+        let aeron_dir = format!("/dev/shm/aeron-replay-feed-{run_id}");
+        let container_file = format!("/datasets/{rel}");
+        let host_run_dir = app.cfg.host_runs.join(&run_id);
+        let run_bind = format!("{}:/runs", host_run_dir.display());
+        let ds_bind = format!("{}:/datasets:ro", app.cfg.host_datasets.display());
+
+        let mut producer_cmd = vec![
+            "producer".to_string(),
+            "--file".to_string(),
+            container_file,
+            "--run-dir".to_string(),
+            "/runs".to_string(),
+            "--aeron-dir".to_string(),
+            aeron_dir.clone(),
+            "--speed".to_string(),
+            speed_arg.clone(),
+            "--timestamp".to_string(),
+            timestamp.to_string(),
+            "--timer-slack-ns".to_string(),
+            "1000".to_string(),
+            "--image-digest".to_string(),
+            image_id.clone(),
+            "--consumer-cpuset".to_string(),
+            "9".to_string(),
+        ];
+        if start_seq > 0 {
+            producer_cmd.push("--start-seq".to_string());
+            producer_cmd.push(start_seq.to_string());
+        }
+        if let Some(m) = max_records {
+            producer_cmd.push("--max-records".to_string());
+            producer_cmd.push(m.to_string());
+        }
+        let consumer_cmd = vec![
+            "consumer".to_string(),
+            "--run-dir".to_string(),
+            "/runs".to_string(),
+            "--aeron-dir".to_string(),
+            aeron_dir.clone(),
+            "--idle-timeout-ms".to_string(),
+            "1000".to_string(),
+        ];
+
+        let consumer_name = format!("replay-feed-run-{run_id}-consumer");
+        let producer_name = format!("replay-feed-run-{run_id}-producer");
+        let consumer_binds = vec![run_bind.clone()];
+        let producer_binds = vec![run_bind.clone(), ds_bind.clone()];
+
+        let consumer_id = docker
+            .create_container(
+                &consumer_name,
+                &app.cfg.image,
+                &consumer_cmd,
+                "9",
+                &consumer_binds,
+                &run_id,
+                "consumer",
+            )
+            .map_err(|e| format!("creating consumer container: {e}"))?;
+        if let Err(e) = docker.start_container(&consumer_id) {
+            let _ = docker.remove_container(&consumer_id);
+            return Err(format!("starting consumer container: {e}"));
+        }
+        std::thread::sleep(Duration::from_millis(600));
+        let producer_id = match docker.create_container(
+            &producer_name,
+            &app.cfg.image,
+            &producer_cmd,
+            "5",
+            &producer_binds,
+            &run_id,
+            "producer",
+        ) {
+            Ok(id) => id,
+            Err(e) => {
+                let _ = docker.remove_container(&consumer_id);
+                return Err(format!("creating producer container: {e}"));
+            }
+        };
+        if let Err(e) = docker.start_container(&producer_id) {
+            let _ = docker.remove_container(&producer_id);
+            let _ = docker.remove_container(&consumer_id);
+            return Err(format!("starting producer container: {e}"));
+        }
+
+        eprintln!("started run {run_id}: consumer {consumer_id}, producer {producer_id}");
+
+        // Watchdog: wait for the containers to exit, make sure run.json is
+        // terminal (a killed producer must not leave the lock stuck), then
+        // remove both containers (the Docker-API equivalent of --rm).
+        let app_w = Arc::clone(app);
+        let run_id_w = run_id.clone();
+        let run_dir_w = run_dir.clone();
+        std::thread::spawn(move || {
+            let docker = Docker::new(app_w.cfg.docker_socket.clone());
+            let mut producer_exit_code: Option<i64> = None;
+            let mut consumer_dead_since: Option<std::time::Instant> = None;
+            let mut producer_dead_since: Option<std::time::Instant> = None;
+            let deadline = std::time::Instant::now() + Duration::from_secs(12 * 3600);
+            loop {
+                let p_running = docker.container_running(&producer_id).unwrap_or(false);
+                let c_running = docker.container_running(&consumer_id).unwrap_or(false);
+                if !p_running && producer_dead_since.is_none() {
+                    producer_dead_since = Some(std::time::Instant::now());
+                    producer_exit_code = docker.container_exit_code(&producer_id);
+                }
+                if !c_running && consumer_dead_since.is_none() {
+                    consumer_dead_since = Some(std::time::Instant::now());
+                }
+                let p_gone_grace = producer_dead_since
+                    .map(|t| t.elapsed() > Duration::from_secs(15))
+                    .unwrap_or(false);
+                let c_gone_grace = consumer_dead_since
+                    .map(|t| t.elapsed() > Duration::from_secs(15))
+                    .unwrap_or(false);
+                if !p_running && !c_running {
+                    break;
+                }
+                if !p_running && c_gone_grace {
+                    break;
+                }
+                if !c_running && p_gone_grace {
+                    break;
+                }
+                if std::time::Instant::now() > deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            }
+
+            // Finalise a run.json that is still running/missing after the
+            // containers are gone.
+            let status = crate::artifacts::read_run_status(&run_dir_w);
+            if status.is_none() || status.as_deref() == Some("running") {
+                let mut doc = read_run_json(&run_dir_w).unwrap_or_else(|| json!({}));
+                doc["status"] = json!("failed");
+                doc["ended_unix_ms"] = json!(now_ms());
+                let code = producer_exit_code
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "unknown".to_string());
+                doc["error"] = json!(format!(
+                    "producer container exited without finalising run.json (exit code {code})"
+                ));
+                let _ = crate::artifacts::write_json_atomic(&run_dir_w, RUN_JSON, &doc);
+            }
+            let _ = docker.remove_container(&producer_id);
+            let _ = docker.remove_container(&consumer_id);
+            eprintln!("run {run_id_w} containers cleaned up");
+            if let Ok(mut g) = app_w.live.lock() {
+                if g.as_deref() == Some(run_id_w.as_str()) {
+                    *g = None;
+                }
+            }
+        });
+        Ok(())
+    })();
+
+    if let Err(e) = outcome {
+        let doc = json!({
+            "status": "failed",
+            "error": e,
+            "ended_unix_ms": now_ms(),
+            "params": {
+                "run_id": run_id,
+                "file": format!("/datasets/{rel}"),
+                "speed": speed_arg,
+                "ts_field": timestamp,
+                "start_seq": start_seq,
+                "max_records": max_records,
+                "started_unix_ms": now_ms(),
+            }
+        });
+        let _ = crate::artifacts::write_json_atomic(&run_dir, RUN_JSON, &doc);
+        *live_guard = None;
+        return Err(e);
+    }
+    Ok(run_id)
+}
+
+// ---------------------------------------------------------------------------
+// Runs list
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct RunRow {
+    id: String,
+    status: String,
+    started_unix_ms: u64,
+    ended_unix_ms: Option<u64>,
+    records: Option<u64>,
+    params_file: Option<String>,
+    speed: String,
+    drift_ns: Option<i64>,
+    drift_fail: Option<bool>,
+    lag_p99_ns: Option<i64>,
+    transport_p50_ns: Option<i64>,
+    error: Option<String>,
+    reason: Option<String>,
+}
+
+fn metric_records(run_dir: &Path) -> (Option<Value>, Option<Value>) {
+    let mut summary = None;
+    let mut analysis = None;
+    let Ok(f) = File::open(run_dir.join(METRICS_JSONL)) else {
+        return (summary, analysis);
+    };
+    for line in BufReader::new(f).lines().map_while(Result::ok) {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if let Ok(v) = serde_json::from_str::<Value>(&line) {
+            match v.get("record").and_then(Value::as_str) {
+                Some("producer_summary") => summary = Some(v),
+                Some("analysis") => analysis = Some(v),
+                _ => {}
+            }
+        }
+    }
+    (summary, analysis)
+}
+
+fn read_run_row(run_dir: &Path, id: &str) -> Option<RunRow> {
+    let doc = read_run_json(run_dir)?;
+    let params = doc.get("params").cloned().unwrap_or_else(|| json!({}));
+    let (summary, analysis) = metric_records(run_dir);
+    let started = params
+        .get("started_unix_ms")
+        .and_then(Value::as_u64)
+        .or_else(|| doc.get("started_unix_ms").and_then(Value::as_u64))
+        .unwrap_or(0);
+    let drift_ns = summary
+        .as_ref()
+        .and_then(|s| s.pointer("/metric2_drift/drift_ns"))
+        .and_then(Value::as_i64)
+        .or_else(|| {
+            doc.pointer("/metric2_drift/drift_ns")
+                .and_then(Value::as_i64)
+        });
+    let drift_fail = summary
+        .as_ref()
+        .and_then(|s| s.pointer("/metric2_drift/drift_fail"))
+        .and_then(Value::as_bool)
+        .or_else(|| doc.get("drift_fail").and_then(Value::as_bool));
+    let lag_p99_ns = summary
+        .as_ref()
+        .and_then(|s| s.pointer("/metric1_lag_ns/p99_ns"))
+        .and_then(Value::as_i64);
+    let transport_p50_ns = analysis
+        .as_ref()
+        .and_then(|a| a.pointer("/transport_cost_ns/p50_ns"))
+        .and_then(Value::as_i64);
+    Some(RunRow {
+        id: id.to_string(),
+        status: doc
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+            .to_string(),
+        started_unix_ms: started,
+        ended_unix_ms: doc.get("ended_unix_ms").and_then(Value::as_u64),
+        records: doc
+            .get("records")
+            .and_then(Value::as_u64)
+            .or_else(|| params.get("max_records").and_then(Value::as_u64)),
+        params_file: params
+            .get("file")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+        speed: params
+            .get("speed")
+            .and_then(Value::as_str)
+            .unwrap_or("?")
+            .to_string(),
+        drift_ns,
+        drift_fail,
+        lag_p99_ns,
+        transport_p50_ns,
+        error: doc
+            .get("error")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+        reason: doc
+            .get("reason")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+    })
+}
+
+fn list_runs(app: &Arc<App>) -> Vec<RunRow> {
+    let mut out = Vec::new();
+    let Ok(rd) = fs::read_dir(&app.cfg.runs_dir) else {
+        return out;
+    };
+    for e in rd.filter_map(|e| e.ok()) {
+        let p = e.path();
+        if !p.is_dir() {
+            continue;
+        }
+        let Some(id) = p.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !is_safe_run_id(id) {
+            continue;
+        }
+        if let Some(row) = read_run_row(&p, id) {
+            out.push(row);
+        }
+    }
+    out.sort_by(|a, b| {
+        b.started_unix_ms
+            .cmp(&a.started_unix_ms)
+            .then_with(|| b.id.cmp(&a.id))
+    });
+    out
+}
+
+fn fmt_ms(ms: u64) -> String {
+    fmt_utc_ns(ms.saturating_mul(1_000_000))
+}
+
+fn fmt_us(ns: i64) -> String {
+    format!("{:.3} µs", ns as f64 / 1000.0)
+}
+
+fn fmt_opt_us(v: Option<i64>) -> String {
+    match v {
+        Some(ns) => fmt_us(ns),
+        None => "—".to_string(),
+    }
+}
+
+fn page_runs(app: &Arc<App>, query: &BTreeMap<String, String>) -> Response {
+    let filter = query.get("file").map(|s| s.trim().to_string());
+    let all = list_runs(app);
+    let mut rows = String::new();
+    for r in &all {
+        if let Some(f) = &filter {
+            let matches = r
+                .params_file
+                .as_deref()
+                .map(|p| p.contains(f.as_str()))
+                .unwrap_or(false);
+            if !matches {
+                continue;
+            }
+        }
+        let file_cell = r
+            .params_file
+            .as_deref()
+            .map(|f| {
+                format!(
+                    "{} <a href=\"/runs?file={}\" title=\"runs of this file\">⧉</a>",
+                    esc(f),
+                    url_encode(f)
+                )
+            })
+            .unwrap_or_else(|| "—".to_string());
+        let lag = r.lag_p99_ns.map(fmt_us).unwrap_or_else(|| "—".to_string());
+        let transport = fmt_opt_us(r.transport_p50_ns);
+        let drift = match (r.drift_ns, r.drift_fail) {
+            (Some(d), Some(fail)) => format!(
+                "{:.3} ms{}",
+                d as f64 / 1_000_000.0,
+                if fail { " ⚠" } else { "" }
+            ),
+            _ => "—".to_string(),
+        };
+        let duration = match (r.started_unix_ms, r.ended_unix_ms) {
+            (s, Some(e)) if e >= s => {
+                let ns = (e - s) * 1_000_000;
+                if ns < 1_000_000_000 {
+                    format!("{:.1} ms", ns as f64 / 1_000_000.0)
+                } else {
+                    format!("{:.2} s", ns as f64 / 1_000_000_000.0)
+                }
+            }
+            _ => "—".to_string(),
+        };
+        let status_extra = r
+            .error
+            .as_deref()
+            .or(r.reason.as_deref())
+            .map(|s| format!(" <span class=\"muted\">{}</span>", esc(s)))
+            .unwrap_or_default();
+        rows.push_str(&format!(
+            "<tr><td class=\"mono\"><a href=\"/runs/{id}\">{id}</a></td>\
+             <td class=\"mono\">{file_cell}</td><td>{speed}</td><td>{records}</td>\
+             <td><span class=\"badge {status}\">{status}</span>{status_extra}</td>\
+             <td class=\"mono\">{drift}</td><td class=\"mono\">{lag}</td>\
+             <td class=\"mono\">{transport}</td><td class=\"mono\">{duration}</td></tr>",
+            id = esc(&r.id),
+            file_cell = file_cell,
+            speed = esc(&r.speed),
+            records = r
+                .records
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "—".to_string()),
+            status = esc(&r.status),
+            drift = drift,
+            lag = lag,
+            transport = transport,
+            duration = duration,
+        ));
+    }
+    if rows.is_empty() {
+        rows = "<tr><td colspan=\"9\" class=\"muted\">No runs yet. Pick a dataset and press Run.</td></tr>".to_string();
+    }
+    let filter_note = filter
+        .as_deref()
+        .map(|f| {
+            format!(
+                " <span class=\"badge running\">file ~ {}</span> <a href=\"/runs\">clear</a>",
+                esc(f)
+            )
+        })
+        .unwrap_or_default();
+    let body = format!(
+        "<h1>Runs {filter_note}</h1><p class=\"muted\">{} run(s) under <span class=\"mono\">{}</span>.</p>\
+         <div class=\"wrap\"><table><thead><tr><th>Run</th><th>File</th><th>Speed</th><th>Records</th>\
+         <th>Status</th><th>Drift</th><th>Lag p99</th><th>Transport p50</th><th>Duration</th></tr></thead>\
+         <tbody>{rows}</tbody></table></div>",
+        all.len(),
+        esc(&app.cfg.runs_dir.display().to_string())
+    );
+    Response::html(200, page("Runs", "runs", &body))
+}
+
+// ---------------------------------------------------------------------------
+// Run detail
+// ---------------------------------------------------------------------------
+
+fn kv(doc: &Value, path: &str) -> String {
+    match doc.pointer(path) {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Null) | None => "—".to_string(),
+        Some(other) => other.to_string(),
+    }
+}
+
+fn page_run_detail(app: &Arc<App>, run_id: &str) -> Response {
+    let run_dir = app.cfg.runs_dir.join(run_id);
+    if !run_dir.is_dir() {
+        return not_found();
+    }
+    let Some(doc) = read_run_json(&run_dir) else {
+        return Response::html(
+            200,
+            page(
+                run_id,
+                "runs",
+                &format!(
+                    "<h1>{}</h1><div class=\"notice\">No run.json yet — the run may be starting. \
+                     <meta http-equiv=\"refresh\" content=\"2\"></div>",
+                    esc(run_id)
+                ),
+            ),
+        );
+    };
+    let status = doc
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown")
+        .to_string();
+    let is_live = status == "running" || status == "starting";
+
+    if !is_live && run_dir.join(PRODUCER_JSONL).is_file() && run_dir.join(CONSUMER_JSONL).is_file()
+    {
+        let _ = ensure_analysis(&run_dir);
+    }
+    let (summary, analysis) = metric_records(&run_dir);
+    let params = doc.get("params").cloned().unwrap_or_else(|| json!({}));
+
+    let card = |k: &str, v: String, s: String| {
+        format!(
+            "<div class=\"card\"><div class=\"k\">{}</div><div class=\"v\">{}</div><div class=\"s\">{}</div></div>",
+            esc(k),
+            v,
+            s
+        )
+    };
+    let mut cards = String::new();
+    if let Some(sum) = &summary {
+        let lag = &sum["metric1_lag_ns"];
+        cards.push_str(&card(
+            "Metric 1 · lag p50",
+            fmt_opt_us(lag.get("p50_ns").and_then(Value::as_i64)),
+            format!(
+                "p99 {} · p999 {} · max {}",
+                fmt_us(lag["p99_ns"].as_i64().unwrap_or(0)),
+                fmt_us(lag["p999_ns"].as_i64().unwrap_or(0)),
+                fmt_us(lag["max_ns"].as_i64().unwrap_or(0))
+            ),
+        ));
+        let drift = &sum["metric2_drift"];
+        let evaluated = drift["evaluated"].as_bool().unwrap_or(false);
+        let drift_fail = drift["drift_fail"].as_bool().unwrap_or(false);
+        cards.push_str(&card(
+            "Metric 2 · drift",
+            if evaluated {
+                format!(
+                    "{:.3} ms",
+                    drift["drift_ns"].as_i64().unwrap_or(0) as f64 / 1_000_000.0
+                )
+            } else {
+                "n/a".to_string()
+            },
+            if !evaluated {
+                "not evaluated (unpaced)".to_string()
+            } else if drift_fail {
+                "❌ FAIL (drift > max)".to_string()
+            } else {
+                "✅ pass".to_string()
+            },
+        ));
+        let bp = &sum["metric3_backpressure"];
+        cards.push_str(&card(
+            "Metric 3 · back-pressure",
+            format!("{} episode(s)", bp["episodes"].as_u64().unwrap_or(0)),
+            format!("stall {}", fmt_us(bp["stall_ns"].as_i64().unwrap_or(0))),
+        ));
+        let gaps = &sum["metric5_throttle_gaps"];
+        cards.push_str(&card(
+            "Metric 5 · wake after target",
+            format!("{}", gaps["wake_after_target_count"].as_u64().unwrap_or(0)),
+            format!(
+                "overshoot p50 {} · p99 {}",
+                fmt_us(gaps["wake_overshoot_ns"]["p50_ns"].as_i64().unwrap_or(0)),
+                fmt_us(gaps["wake_overshoot_ns"]["p99_ns"].as_i64().unwrap_or(0))
+            ),
+        ));
+        cards.push_str(&card(
+            "Throughput",
+            format!(
+                "{:.0} msg/s",
+                sum["throughput_msgs_per_s"].as_f64().unwrap_or(0.0)
+            ),
+            format!("{} records", sum["records"].as_u64().unwrap_or(0)),
+        ));
+    }
+    if let Some(a) = &analysis {
+        cards.push_str(&card(
+            "Metric 4 · end-to-end p50",
+            fmt_opt_us(a.pointer("/e2e_latency_ns/p50_ns").and_then(Value::as_i64)),
+            format!(
+                "p99 {} · max {}",
+                fmt_us(
+                    a.pointer("/e2e_latency_ns/p99_ns")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0)
+                ),
+                fmt_us(
+                    a.pointer("/e2e_latency_ns/max_ns")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0)
+                )
+            ),
+        ));
+        cards.push_str(&card(
+            "Transport p50",
+            fmt_opt_us(
+                a.pointer("/transport_cost_ns/p50_ns")
+                    .and_then(Value::as_i64),
+            ),
+            format!(
+                "p99 {} · matched {} / produced {}",
+                fmt_us(
+                    a.pointer("/transport_cost_ns/p99_ns")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0)
+                ),
+                a["matched"].as_u64().unwrap_or(0),
+                a["seqs_produced"].as_u64().unwrap_or(0)
+            ),
+        ));
+    }
+    if cards.is_empty() {
+        cards.push_str("<div class=\"card\"><div class=\"k\">Metrics</div><div class=\"v\">—</div><div class=\"s\">no producer summary yet</div></div>");
+    }
+
+    let mut progress = String::new();
+    if is_live {
+        // Latest progress line from metrics.jsonl
+        if let Ok(f) = File::open(run_dir.join(METRICS_JSONL)) {
+            let last = BufReader::new(f)
+                .lines()
+                .map_while(Result::ok)
+                .filter(|l| !l.trim().is_empty())
+                .last();
+            if let Some(l) = last {
+                progress = format!(
+                    "<div class=\"notice\">Run in progress — <span class=\"mono\">{}</span>. \
+                     This page refreshes every 2s. <meta http-equiv=\"refresh\" content=\"2\"></div>",
+                    esc(&l)
+                );
+            } else {
+                progress = "<div class=\"notice\">Run in progress — starting… <meta http-equiv=\"refresh\" content=\"2\"></div>".to_string();
+            }
+        }
+    }
+
+    let mut params_rows = String::new();
+    let mut keys: Vec<&String> = params
+        .as_object()
+        .map(|o| o.keys().collect())
+        .unwrap_or_default();
+    keys.sort();
+    for k in keys {
+        let v = &params[k];
+        let text = match v {
+            Value::String(s) => s.clone(),
+            Value::Null => "—".to_string(),
+            other => other.to_string(),
+        };
+        params_rows.push_str(&format!(
+            "<dt>{}</dt><dd class=\"mono\">{}</dd>",
+            esc(k),
+            esc(&text)
+        ));
+    }
+    let top_rows = format!(
+        "<dt>status</dt><dd><span class=\"badge {status}\">{status}</span></dd>\
+         <dt>records</dt><dd class=\"mono\">{}</dd>\
+         <dt>started</dt><dd class=\"mono\">{}</dd>\
+         <dt>ended</dt><dd class=\"mono\">{}</dd>\
+         <dt>reason / error</dt><dd class=\"mono\">{}</dd>",
+        doc.get("records")
+            .and_then(Value::as_u64)
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "—".to_string()),
+        params
+            .get("started_unix_ms")
+            .and_then(Value::as_u64)
+            .map(fmt_ms)
+            .unwrap_or_else(|| "—".to_string()),
+        doc.get("ended_unix_ms")
+            .and_then(Value::as_u64)
+            .map(fmt_ms)
+            .unwrap_or_else(|| "—".to_string()),
+        esc(&kv(&doc, "/error").replace("—", &kv(&doc, "/reason"))),
+    );
+
+    let artifacts: String = [PRODUCER_JSONL, CONSUMER_JSONL, METRICS_JSONL, RUN_JSON]
+        .iter()
+        .map(|name| {
+            format!(
+                "<a href=\"/runs/{}/artifact/{}\">{}</a>",
+                url_encode(run_id),
+                name,
+                name
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" · ");
+
+    let body = format!(
+        "<h1 class=\"mono\">{} <span class=\"badge {status}\">{status}</span></h1>{progress}\
+         <div class=\"cards\">{cards}</div>\
+         <p>{artifacts}</p>\
+         <h2>Run parameters</h2><dl>{top_rows}{params_rows}</dl>\
+         <p class=\"muted\"><a href=\"/runs?file={}\">other runs of this file</a> · <a href=\"/new?file={}\">new run…</a></p>",
+        esc(run_id),
+        esc(&url_encode(&kv(&params, "/file"))),
+        esc(&url_encode(&kv(&params, "/file"))),
+    );
+    Response::html(200, page(&format!("Run {run_id}"), "runs", &body))
+}
+
+fn serve_artifact(app: &Arc<App>, run_id: &str, name: &str) -> Response {
+    let path = app.cfg.runs_dir.join(run_id).join(name);
+    match fs::read(&path) {
+        Ok(bytes) => Response::bytes(200, "text/plain; charset=utf-8", &bytes),
+        Err(_) => not_found(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Docker Engine API over the unix socket (std only)
+// ---------------------------------------------------------------------------
+
+struct Docker {
+    socket: PathBuf,
+}
+
+impl Docker {
+    fn new(socket: PathBuf) -> Self {
+        Self { socket }
+    }
+
+    fn request(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<(u16, Vec<u8>), String> {
+        let mut stream = UnixStream::connect(&self.socket)
+            .map_err(|e| format!("connecting {}: {e}", self.socket.display()))?;
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(20)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(20)));
+        let body_bytes = body
+            .map(|v| serde_json::to_vec(v).map_err(|e| format!("encode: {e}")))
+            .transpose()?
+            .unwrap_or_default();
+        let mut head = format!(
+            "{method} {path} HTTP/1.1\r\nHost: docker\r\nConnection: close\r\nAccept: application/json\r\n"
+        );
+        if body.is_some() {
+            head.push_str("Content-Type: application/json\r\n");
+            head.push_str(&format!("Content-Length: {}\r\n", body_bytes.len()));
+        }
+        head.push_str("\r\n");
+        stream
+            .write_all(head.as_bytes())
+            .map_err(|e| format!("write: {e}"))?;
+        if !body_bytes.is_empty() {
+            stream
+                .write_all(&body_bytes)
+                .map_err(|e| format!("write: {e}"))?;
+        }
+        let mut raw = Vec::new();
+        stream
+            .read_to_end(&mut raw)
+            .map_err(|e| format!("read response: {e}"))?;
+        let pos = find_header_end(&raw).ok_or("malformed docker response (no header end)")?;
+        let head_text = String::from_utf8_lossy(&raw[..pos]).to_string();
+        let status = head_text
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse::<u16>().ok())
+            .ok_or("malformed docker status line")?;
+        let mut chunked = false;
+        for line in head_text.lines().skip(1) {
+            if let Some((k, v)) = line.split_once(':') {
+                if k.trim().eq_ignore_ascii_case("transfer-encoding")
+                    && v.to_ascii_lowercase().contains("chunked")
+                {
+                    chunked = true;
+                }
+            }
+        }
+        let mut body = raw[pos + 4..].to_vec();
+        if chunked {
+            body = decode_chunked(&body).unwrap_or_default();
+        }
+        Ok((status, body))
+    }
+
+    fn image_id(&self, image: &str) -> Option<String> {
+        let path = format!("/images/{}/json", url_encode(image));
+        // `/images/.../json` needs the name percent-encoded, slashes included.
+        let (status, body) = self.request("GET", &path, None).ok()?;
+        if status != 200 {
+            return None;
+        }
+        let v: Value = serde_json::from_slice(&body).ok()?;
+        v.get("Id").and_then(Value::as_str).map(ToOwned::to_owned)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_container(
+        &self,
+        name: &str,
+        image: &str,
+        cmd: &[String],
+        cpuset: &str,
+        binds: &[String],
+        run_id: &str,
+        role: &str,
+    ) -> Result<String, String> {
+        let cfg = json!({
+            "Image": image,
+            "Entrypoint": ["/usr/local/bin/replay-feed"],
+            "Cmd": cmd,
+            "Labels": {
+                "replay-feed.run": run_id,
+                "replay-feed.role": role,
+            },
+            "HostConfig": {
+                "AutoRemove": false,
+                "IpcMode": "host",
+                "CpusetCpus": cpuset,
+                "ShmSize": 2_147_483_648u64,
+                "CapAdd": ["SYS_NICE"],
+                "Ulimits": [
+                    {"Name": "rtprio", "Soft": 80, "Hard": 80},
+                    {"Name": "memlock", "Soft": -1, "Hard": -1}
+                ],
+                "Binds": binds,
+            }
+        });
+        let path = format!("/containers/create?name={}", url_encode(name));
+        let (status, body) = self.request("POST", &path, Some(&cfg))?;
+        if status != 201 {
+            return Err(format!(
+                "docker create returned {status}: {}",
+                String::from_utf8_lossy(&body)
+            ));
+        }
+        let v: Value = serde_json::from_slice(&body).map_err(|e| format!("create parse: {e}"))?;
+        v.get("Id")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned)
+            .ok_or_else(|| "docker create returned no Id".to_string())
+    }
+
+    fn start_container(&self, id: &str) -> Result<(), String> {
+        let path = format!("/containers/{id}/start");
+        let (status, body) = self.request("POST", &path, None)?;
+        if status == 204 || status == 304 {
+            Ok(())
+        } else {
+            Err(format!(
+                "docker start returned {status}: {}",
+                String::from_utf8_lossy(&body)
+            ))
+        }
+    }
+
+    fn container_running(&self, id: &str) -> Result<bool, String> {
+        let path = format!("/containers/{id}/json");
+        let (status, body) = self.request("GET", &path, None)?;
+        if status != 200 {
+            return Ok(false);
+        }
+        let v: Value = serde_json::from_slice(&body).map_err(|e| format!("inspect parse: {e}"))?;
+        Ok(v.pointer("/State/Running")
+            .and_then(Value::as_bool)
+            .unwrap_or(false))
+    }
+
+    fn container_exit_code(&self, id: &str) -> Option<i64> {
+        let path = format!("/containers/{id}/json");
+        let (status, body) = self.request("GET", &path, None).ok()?;
+        if status != 200 {
+            return None;
+        }
+        let v: Value = serde_json::from_slice(&body).ok()?;
+        v.pointer("/State/ExitCode").and_then(Value::as_i64)
+    }
+
+    fn remove_container(&self, id: &str) -> Result<(), String> {
+        let path = format!("/containers/{id}?force=1");
+        let (status, _) = self.request("DELETE", &path, None)?;
+        if status == 204 || status == 404 {
+            Ok(())
+        } else {
+            Err(format!("docker delete returned {status}"))
+        }
+    }
+}
+
+fn decode_chunked(data: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < data.len() {
+        let Some(line_end) = data[i..].windows(2).position(|w| w == b"\r\n") else {
+            break;
+        };
+        let line = &data[i..i + line_end];
+        let size_str = String::from_utf8_lossy(line);
+        let size =
+            usize::from_str_radix(size_str.split(';').next().unwrap_or("").trim(), 16).unwrap_or(0);
+        i += line_end + 2;
+        if size == 0 {
+            break;
+        }
+        let end = (i + size).min(data.len());
+        out.extend_from_slice(&data[i..end]);
+        i = end;
+        if data.get(i..i + 2) == Some(b"\r\n") {
+            i += 2;
+        }
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// UTC time helpers (no date dependency)
+// ---------------------------------------------------------------------------
+
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    (y, m as u32, d as u32)
+}
+
+fn date_parts_from_ns(ns: u64) -> (i64, u32, u32, u32, u32, u32) {
+    let secs = (ns / 1_000_000_000) as i64;
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let (y, m, d) = civil_from_days(days);
+    (
+        y,
+        m,
+        d,
+        (rem / 3600) as u32,
+        ((rem % 3600) / 60) as u32,
+        (rem % 60) as u32,
+    )
+}
+
+fn utc_date_from_ns(ns: u64) -> String {
+    let (y, m, d, _, _, _) = date_parts_from_ns(ns);
+    format!("{y:04}{m:02}{d:02}")
+}
+
+fn fmt_utc_ns(ns: u64) -> String {
+    let (y, m, d, hh, mm, ss) = date_parts_from_ns(ns);
+    format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}:{ss:02}")
+}
+
+fn utc_stamp_now() -> String {
+    let ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let (y, m, d, hh, mm, ss) = date_parts_from_ns(ns);
+    format!("{y:04}{m:02}{d:02}T{hh:02}{mm:02}{ss:02}Z")
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slug_and_dates() {
+        assert_eq!(slugify("XNAS-ITCH 20230914"), "xnas-itch-20230914");
+        assert_eq!(utc_date_from_ns(0), "19700101");
+        assert_eq!(fmt_utc_ns(0), "1970-01-01 00:00:00");
+    }
+
+    #[test]
+    fn speed_validation() {
+        assert_eq!(sanitize_speed("1").unwrap(), ("1".into(), "1x".into()));
+        assert_eq!(sanitize_speed("inf").unwrap(), ("inf".into(), "inf".into()));
+        assert_eq!(
+            sanitize_speed("1000").unwrap(),
+            ("1000".into(), "1000x".into())
+        );
+        assert!(sanitize_speed("0").is_err());
+        assert!(sanitize_speed("-2").is_err());
+        assert!(sanitize_speed("nope").is_err());
+    }
+
+    #[test]
+    fn escapes_html() {
+        assert_eq!(esc("<a & \"b\">"), "&lt;a &amp; &quot;b&quot;&gt;");
+    }
+
+    #[test]
+    fn safe_ids_and_artifacts() {
+        assert!(is_safe_run_id("20261217T000000Z-xnas-1x"));
+        assert!(!is_safe_run_id("../etc"));
+        assert!(is_artifact_name("producer.jsonl"));
+        assert!(!is_artifact_name("../../etc/passwd"));
+    }
+
+    #[test]
+    fn url_roundtrip() {
+        let s = "a b/c?d=e";
+        assert_eq!(url_decode(&url_encode(s).replace("%20", "+")), s);
+    }
+}

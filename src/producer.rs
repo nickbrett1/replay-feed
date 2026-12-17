@@ -15,6 +15,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use rusteron_client::*;
 use rusteron_media_driver::{AeronDriver, AeronDriverContext};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 use crate::artifacts::{
     append_metrics_line, count_lines, process_context, write_json_atomic, Dist, CONSUMER_JSONL,
@@ -50,6 +51,8 @@ replay-feed producer --file <path> --run-dir <dir> [options]
   --start-seq <n>               skip first n file records (default 0)
   --max-records <n>             emit at most n records (default all)
   --exit-grace-ms <ms>          wait after complete so consumer can idle-exit, default 1500
+  --image-digest <digest>       container image digest recorded in run.json (console)
+  --consumer-cpuset <cpuset>    consumer cpuset recorded in run.json (console)
   --help
 
 Two-process run: start this process, then `replay-feed consumer --run-dir <dir>`
@@ -104,6 +107,8 @@ struct Args {
     exit_grace_ms: u64,
     connected_timeout_ms: u64,
     flush_every: u64,
+    image_digest: Option<String>,
+    consumer_cpuset: Option<String>,
 }
 
 fn parse_args(argv: &[String]) -> Result<Args, String> {
@@ -125,6 +130,8 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
     let mut exit_grace_ms = 1500u64;
     let mut connected_timeout_ms = 20_000u64;
     let mut flush_every = 1000u64;
+    let mut image_digest = None;
+    let mut consumer_cpuset = None;
 
     let mut i = 0;
     while i < argv.len() {
@@ -187,6 +194,8 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
                     .parse()
                     .map_err(|_| "--flush-every must be an integer")?
             }
+            "--image-digest" => image_digest = Some(val(&mut i)?),
+            "--consumer-cpuset" => consumer_cpuset = Some(val(&mut i)?),
             other => return Err(format!("unknown argument {other}")),
         }
         i += 1;
@@ -207,7 +216,33 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         exit_grace_ms,
         connected_timeout_ms,
         flush_every: flush_every.max(1),
+        image_digest,
+        consumer_cpuset,
     })
+}
+
+/// Streaming SHA-256 of the source file, recorded in run.json so a history
+/// row can be tied to the exact bytes that were replayed.
+fn sha256_file_hex(path: &Path) -> Result<String, String> {
+    use std::io::Read;
+    let mut f = File::open(path).map_err(|e| format!("hashing {}: {e}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = f
+            .read(&mut buf)
+            .map_err(|e| format!("hashing {}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        out.push_str(&format!("{b:02x}"));
+    }
+    Ok(out)
 }
 
 fn unix_ms() -> u64 {
@@ -288,9 +323,13 @@ fn run_inner(argv: &[String]) -> Result<i32, String> {
 
     unsafe { signal(SIGTERM, on_term) };
 
+    let file_sha256 = sha256_file_hex(&a.file)?;
     let mut params = json!({
         "run_id": a.run_dir.file_name().and_then(|s| s.to_str()).unwrap_or(""),
         "file": a.file.display().to_string(),
+        "file_sha256": file_sha256,
+        "image_digest": a.image_digest,
+        "consumer_cpuset": a.consumer_cpuset,
         "schema": "mbo",
         "ts_field": a.timestamp.label(),
         "speed": a.speed.label(),

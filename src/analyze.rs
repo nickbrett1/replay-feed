@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
@@ -125,8 +125,44 @@ pub fn run(argv: &[String]) -> i32 {
 
 fn run_inner(argv: &[String]) -> Result<i32, String> {
     let args = parse_args(argv)?;
-    let producers = read_producer(&args.run_dir.join(PRODUCER_JSONL))?;
-    let (consumers, dup_consumer) = read_consumer(&args.run_dir.join(CONSUMER_JSONL))?;
+    let r = compute_result(&args.run_dir)?;
+    append_metrics_line(&args.run_dir, &r.summary)
+        .map_err(|e| format!("appending metrics.jsonl: {e}"))?;
+
+    r.e2e.print_line("metric4 e2e (read_ns - target_ns)");
+    r.transport
+        .print_line("transport (read_ns - offer_return_ns)");
+    println!(
+        "matched {}  produced {}  consumed {}  missing_in_producer {}  produced_not_consumed {}  dup_consumer {}",
+        r.matched, r.produced, r.consumed, r.missing, r.produced_not_consumed, r.dup_consumer
+    );
+    println!(
+        "{}",
+        serde_json::to_string(&r.summary).unwrap_or_else(|_| "{}".to_string())
+    );
+
+    if r.produced_not_consumed == 0 && r.missing == 0 && r.dup_consumer == 0 {
+        Ok(0)
+    } else {
+        Ok(1)
+    }
+}
+
+struct AnalysisResult {
+    summary: Value,
+    e2e: Dist,
+    transport: Dist,
+    matched: u64,
+    produced: usize,
+    consumed: usize,
+    missing: usize,
+    produced_not_consumed: usize,
+    dup_consumer: u64,
+}
+
+fn compute_result(run_dir: &Path) -> Result<AnalysisResult, String> {
+    let producers = read_producer(&run_dir.join(PRODUCER_JSONL))?;
+    let (consumers, dup_consumer) = read_consumer(&run_dir.join(CONSUMER_JSONL))?;
 
     let mut e2e = Vec::with_capacity(consumers.len());
     let mut transport = Vec::with_capacity(consumers.len());
@@ -174,27 +210,46 @@ fn run_inner(argv: &[String]) -> Result<i32, String> {
         "e2e_latency_ns": e2e_dist.to_json(),
         "transport_cost_ns": transport_dist.to_json(),
     });
-    append_metrics_line(&args.run_dir, &summary)
-        .map_err(|e| format!("appending metrics.jsonl: {e}"))?;
+    Ok(AnalysisResult {
+        summary,
+        e2e: e2e_dist,
+        transport: transport_dist,
+        matched,
+        produced: producers.len(),
+        consumed: consumers.len(),
+        missing: missing.len(),
+        produced_not_consumed: produced_not_consumed.len(),
+        dup_consumer,
+    })
+}
 
-    e2e_dist.print_line("metric4 e2e (read_ns - target_ns)");
-    transport_dist.print_line("transport (read_ns - offer_return_ns)");
-    println!(
-        "matched {matched}  produced {}  consumed {}  missing_in_producer {}  produced_not_consumed {}  dup_consumer {}",
-        producers.len(),
-        consumers.len(),
-        missing.len(),
-        produced_not_consumed.len(),
-        dup_consumer
-    );
-    println!(
-        "{}",
-        serde_json::to_string(&summary).unwrap_or_else(|_| "{}".to_string())
-    );
-
-    if produced_not_consumed.is_empty() && missing.is_empty() && dup_consumer == 0 {
-        Ok(0)
-    } else {
-        Ok(1)
+/// Read the last `record: analysis` line from metrics.jsonl if present.
+pub fn read_existing_analysis(run_dir: &std::path::Path) -> Option<Value> {
+    let f = File::open(run_dir.join(crate::artifacts::METRICS_JSONL)).ok()?;
+    let mut last = None;
+    for line in BufReader::new(f).lines() {
+        let line = line.ok()?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if v.get("record").and_then(Value::as_str) == Some("analysis") {
+            last = Some(v);
+        }
     }
+    last
+}
+
+/// Console entry point: return the analysis record for a finished run,
+/// computing and appending it once if `metrics.jsonl` does not have it yet.
+pub fn ensure_analysis(run_dir: &std::path::Path) -> Result<Value, String> {
+    if let Some(v) = read_existing_analysis(run_dir) {
+        return Ok(v);
+    }
+    let dir = run_dir.to_path_buf();
+    let r = compute_result(&dir)?;
+    append_metrics_line(&dir, &r.summary).map_err(|e| format!("appending metrics.jsonl: {e}"))?;
+    Ok(r.summary)
 }
