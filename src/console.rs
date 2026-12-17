@@ -524,14 +524,16 @@ fn page(title: &str, active: &str, body: &str) -> String {
 const CSS: &str = r#"
 :root{color-scheme:dark}
 *{box-sizing:border-box}
+html{-webkit-text-size-adjust:100%}
 body{margin:0;background:#08182b;color:#dbe7f3;font:15px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif}
 header{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 20px;background:#0b2545;border-bottom:1px solid #1c3f63;position:sticky;top:0;z-index:2;flex-wrap:wrap}
 .brand{display:flex;align-items:center;gap:10px;font-weight:700;letter-spacing:.02em}
 .brand img{width:28px;height:28px;border-radius:7px}
-nav a{color:#9fc4e0;text-decoration:none;margin-left:14px;padding:6px 10px;border-radius:8px;font-weight:600}
+nav{display:flex;gap:4px}
+nav a{color:#9fc4e0;text-decoration:none;padding:6px 10px;border-radius:8px;font-weight:600}
 nav a.active,nav a:hover{background:#12395f;color:#fff}
 main{max-width:1180px;margin:0 auto;padding:22px 18px 48px}
-h1{font-size:1.45rem;margin:0 0 14px}
+h1{font-size:1.45rem;margin:0 0 14px;overflow-wrap:anywhere}
 h2{font-size:1.05rem;margin:26px 0 10px;color:#9fc4e0;text-transform:uppercase;letter-spacing:.06em}
 a{color:#58c7f2}
 table{width:100%;border-collapse:collapse;background:#0d2238;border:1px solid #1c3f63;border-radius:10px;overflow:hidden}
@@ -540,29 +542,63 @@ th{background:#102a44;color:#9fc4e0;font-size:.8rem;text-transform:uppercase;let
 tr:last-child td{border-bottom:none}
 tr:hover td{background:#0f2943}
 .mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.85rem}
-.muted{color:#7d9ab5}
-.wrap{overflow-x:auto}
+.muted{color:#7d9ab5;overflow-wrap:anywhere}
+.wrap{overflow-x:auto;-webkit-overflow-scrolling:touch}
 .cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px;margin:14px 0}
-.card{background:#0d2238;border:1px solid #1c3f63;border-radius:12px;padding:14px}
+.card{background:#0d2238;border:1px solid #1c3f63;border-radius:12px;padding:14px;min-width:0}
 .card .k{font-size:.75rem;color:#8fb3cf;text-transform:uppercase;letter-spacing:.06em}
-.card .v{font-size:1.35rem;font-weight:700;margin-top:5px;color:#fff}
+.card .v{font-size:1.35rem;font-weight:700;margin-top:5px;color:#fff;overflow-wrap:anywhere}
 .card .s{font-size:.78rem;color:#8fb3cf;margin-top:4px}
 .badge{display:inline-block;padding:2px 8px;border-radius:999px;font-size:.75rem;font-weight:700}
 .complete{background:#0f5132;color:#a7f3c4}
 .running,.starting{background:#1f4f7a;color:#bfe4ff}
 .failed,.aborted{background:#6b1d24;color:#ffc9ce}
-.notice{padding:12px 14px;border-radius:10px;margin:12px 0;background:#12395f}
+.notice{padding:12px 14px;border-radius:10px;margin:12px 0;background:#12395f;overflow-wrap:anywhere}
 .notice.error{background:#5c1a20;color:#ffd7da}
 form label{display:block;margin:12px 0 4px;color:#9fc4e0;font-weight:600}
 input,select,button{font:inherit}
-input[type=text],input[type=number],select{width:100%;max-width:460px;padding:9px 11px;border-radius:8px;border:1px solid #2a537d;background:#0b2035;color:#e8f1fb}
-button,.btn{display:inline-block;margin-top:16px;padding:9px 16px;border-radius:8px;border:none;background:#1e88c9;color:#fff;font-weight:700;cursor:pointer;text-decoration:none}
+input[type=text],input[type=number],select{width:100%;max-width:460px;padding:9px 11px;border-radius:8px;border:1px solid #2a537d;background:#0b2035;color:#e8f1fb;min-height:44px}
+button,.btn{display:inline-block;margin-top:16px;padding:9px 16px;border-radius:8px;border:none;background:#1e88c9;color:#fff;font-weight:700;cursor:pointer;text-decoration:none;min-height:44px;line-height:1.4}
 button:hover,.btn:hover{background:#2a9adf}
+td .btn{margin-top:0;padding:5px 10px}
 dl{display:grid;grid-template-columns:max-content 1fr;gap:6px 18px;margin:0}
 dt{color:#8fb3cf}
 dd{margin:0;word-break:break-word}
 footer{text-align:center;color:#587a96;font-size:.78rem;padding:24px}
-@media (max-width:700px){th,td{padding:7px 7px;font-size:.86rem}main{padding:14px 10px 36px}}
+@media (max-width:700px){
+  body{font-size:16px}
+  header{padding:10px 12px;padding-top:calc(10px + env(safe-area-inset-top))}
+  .brand img{width:26px;height:26px}
+  nav{width:100%;display:grid;grid-template-columns:repeat(3,1fr);gap:6px}
+  nav a{margin:0;text-align:center;padding:11px 6px;font-size:.95rem;background:#0e2c4a}
+  nav a.active{background:#1b5d94}
+  main{padding:14px 12px calc(36px + env(safe-area-inset-bottom))}
+  h1{font-size:1.25rem}
+  .cards{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+  .card{padding:11px}
+  .card .v{font-size:1.1rem}
+  form label{margin-top:16px}
+  input[type=text],input[type=number],select{max-width:none;font-size:16px}
+  button{width:100%;margin-top:20px;padding:13px 16px;font-size:1.05rem}
+  .wrap{overflow-x:visible}
+  table.responsive{border:none;background:transparent}
+  table.responsive thead{display:none}
+  table.responsive,table.responsive tbody,table.responsive tr,table.responsive td{display:block;width:100%}
+  table.responsive tr{background:#0d2238;border:1px solid #1c3f63;border-radius:12px;margin-bottom:12px;padding:6px 0}
+  table.responsive tr:hover td{background:transparent}
+  table.responsive td{border:none;padding:5px 12px;font-size:.95rem}
+  table.responsive td::before{content:attr(data-label);display:block;font-size:.68rem;color:#8fb3cf;text-transform:uppercase;letter-spacing:.06em;margin-bottom:1px}
+  table.responsive td:empty{display:none}
+  table.responsive td[data-label=""]::before{display:none}
+  table.responsive td[data-label=""]{padding-top:8px}
+  table.responsive td[data-label=""] .btn{width:100%;text-align:center;margin:0 0 4px;padding:11px 12px}
+  table.responsive td.mono{font-size:.82rem;overflow-wrap:anywhere;word-break:break-word}
+  dl{grid-template-columns:1fr;gap:0}
+  dt{margin-top:10px;font-size:.75rem;text-transform:uppercase;letter-spacing:.05em}
+  dd{margin-bottom:4px}
+  .cards + h2{margin-top:20px}
+  p{overflow-wrap:anywhere}
+}
 "#;
 
 // ---------------------------------------------------------------------------
@@ -810,16 +846,18 @@ fn page_datasets(app: &Arc<App>) -> Response {
         };
         let action = if d.valid {
             format!(
-                "<a class=\"btn\" style=\"margin-top:0;padding:5px 10px\" href=\"/new?file={}\">Run…</a>",
+                "<a class=\"btn\" href=\"/new?file={}\">Run…</a>",
                 url_encode(&d.rel)
             )
         } else {
             String::new()
         };
         rows.push_str(&format!(
-            "<tr><td>{dataset_cell}</td><td>{date_cell}</td><td>{symbols_cell}</td>\
-             <td class=\"mono\">{records_cell}</td><td class=\"mono\">{span_cell}</td>\
-             <td class=\"mono\">{}</td><td class=\"mono\">{}</td><td>{last_run}</td><td>{action}</td></tr>",
+            "<tr><td data-label=\"Dataset\">{dataset_cell}</td><td data-label=\"Date\">{date_cell}</td>\
+             <td data-label=\"Symbols\">{symbols_cell}</td><td data-label=\"Records\" class=\"mono\">{records_cell}</td>\
+             <td data-label=\"ts_event span (UTC)\" class=\"mono\">{span_cell}</td>\
+             <td data-label=\"Size\" class=\"mono\">{}</td><td data-label=\"Path\" class=\"mono\">{}</td>\
+             <td data-label=\"Last run\">{last_run}</td><td data-label=\"\">{action}</td></tr>",
             human_size(d.size),
             esc(&d.rel)
         ));
@@ -832,7 +870,7 @@ fn page_datasets(app: &Arc<App>) -> Response {
     }
     let body = format!(
         "<h1>Datasets</h1><p class=\"muted\">DBN headers read from <span class=\"mono\">{}</span> (read-only). {} file(s).</p>\
-         <div class=\"wrap\"><table><thead><tr><th>Dataset / schema</th><th>Date</th><th>Symbols</th>\
+         <div class=\"wrap\"><table class=\"responsive\"><thead><tr><th>Dataset / schema</th><th>Date</th><th>Symbols</th>\
          <th>Records</th><th>ts_event span (UTC)</th><th>Size</th><th>Path</th><th>Last run</th><th></th></tr></thead>\
          <tbody>{rows}</tbody></table></div>",
         esc(&app.cfg.datasets_root.display().to_string()),
@@ -1439,11 +1477,13 @@ fn page_runs(app: &Arc<App>, query: &BTreeMap<String, String>) -> Response {
             .map(|s| format!(" <span class=\"muted\">{}</span>", esc(s)))
             .unwrap_or_default();
         rows.push_str(&format!(
-            "<tr><td class=\"mono\"><a href=\"/runs/{id}\">{id}</a></td>\
-             <td class=\"mono\">{file_cell}</td><td>{speed}</td><td>{records}</td>\
-             <td><span class=\"badge {status}\">{status}</span>{status_extra}</td>\
-             <td class=\"mono\">{drift}</td><td class=\"mono\">{lag}</td>\
-             <td class=\"mono\">{transport}</td><td class=\"mono\">{duration}</td></tr>",
+            "<tr><td data-label=\"Run\" class=\"mono\"><a href=\"/runs/{id}\">{id}</a></td>\
+             <td data-label=\"File\" class=\"mono\">{file_cell}</td><td data-label=\"Speed\">{speed}</td>\
+             <td data-label=\"Records\">{records}</td>\
+             <td data-label=\"Status\"><span class=\"badge {status}\">{status}</span>{status_extra}</td>\
+             <td data-label=\"Drift\" class=\"mono\">{drift}</td><td data-label=\"Lag p99\" class=\"mono\">{lag}</td>\
+             <td data-label=\"Transport p50\" class=\"mono\">{transport}</td>\
+             <td data-label=\"Duration\" class=\"mono\">{duration}</td></tr>",
             id = esc(&r.id),
             file_cell = file_cell,
             speed = esc(&r.speed),
@@ -1472,7 +1512,7 @@ fn page_runs(app: &Arc<App>, query: &BTreeMap<String, String>) -> Response {
         .unwrap_or_default();
     let body = format!(
         "<h1>Runs {filter_note}</h1><p class=\"muted\">{} run(s) under <span class=\"mono\">{}</span>.</p>\
-         <div class=\"wrap\"><table><thead><tr><th>Run</th><th>File</th><th>Speed</th><th>Records</th>\
+         <div class=\"wrap\"><table class=\"responsive\"><thead><tr><th>Run</th><th>File</th><th>Speed</th><th>Records</th>\
          <th>Status</th><th>Drift</th><th>Lag p99</th><th>Transport p50</th><th>Duration</th></tr></thead>\
          <tbody>{rows}</tbody></table></div>",
         all.len(),
