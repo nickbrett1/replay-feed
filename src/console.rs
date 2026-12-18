@@ -666,7 +666,7 @@ fn inspect_dataset(path: &Path, rel: &str, size: u64) -> DatasetInfo {
         start_ns: 0,
         end_ns: None,
         records: None,
-        recommended: file_name == "xnas-itch-20230914.mbo.dbn.zst",
+        recommended: false,
     };
     let open = File::open(path).and_then(|f| {
         DynDecoder::new_inferred(f, VersionUpgradePolicy::AsIs)
@@ -765,7 +765,18 @@ fn list_datasets(app: &Arc<App>) -> Vec<DatasetInfo> {
 }
 
 fn page_datasets(app: &Arc<App>) -> Response {
-    let datasets = list_datasets(app);
+    let mut datasets = list_datasets(app);
+    // Recommend the smallest valid file that actually decoded to records: the
+    // quickest honest smoke test, not a hardcoded filename that goes stale.
+    let recommended_idx = datasets
+        .iter()
+        .enumerate()
+        .filter(|(_, d)| d.valid && d.records.is_some_and(|n| n > 0))
+        .min_by_key(|(_, d)| d.size)
+        .map(|(i, _)| i);
+    if let Some(i) = recommended_idx {
+        datasets[i].recommended = true;
+    }
     let runs = list_runs(app);
     let mut rows = String::new();
     for d in &datasets {
@@ -792,9 +803,12 @@ fn page_datasets(app: &Arc<App>) -> Response {
                 esc(&d.dataset),
                 esc(&d.schema),
                 if d.recommended {
-                    " <span class=\"badge running\">recommended first file</span>"
+                    format!(
+                        " <a class=\"badge running\" href=\"/new?file={}\" title=\"Smallest valid DBN file — quickest one to try\">▶ recommended first run</a>",
+                        url_encode(&d.rel)
+                    )
                 } else {
-                    ""
+                    String::new()
                 },
                 if d.date_mismatch {
                     " <span class=\"badge failed\">date mismatch</span>"
@@ -868,8 +882,23 @@ fn page_datasets(app: &Arc<App>) -> Response {
             esc(&app.cfg.datasets_root.display().to_string())
         );
     }
+    let callout = recommended_idx
+        .map(|i| {
+            let d = &datasets[i];
+            format!(
+                "<div class=\"notice\"><strong>New here?</strong> Start with <a href=\"/new?file={}\">{}</a> — the smallest valid file on disk ({} records, {}) and the quickest way to see a complete run. <a class=\"btn\" style=\"margin:8px 0 0\" href=\"/new?file={}\">Run it…</a></div>",
+                url_encode(&d.rel),
+                esc(&d.rel),
+                d.records
+                    .map(|n| n.to_string())
+                    .unwrap_or_else(|| "?".to_string()),
+                human_size(d.size),
+                url_encode(&d.rel),
+            )
+        })
+        .unwrap_or_default();
     let body = format!(
-        "<h1>Datasets</h1><p class=\"muted\">DBN headers read from <span class=\"mono\">{}</span> (read-only). {} file(s).</p>\
+        "<h1>Datasets</h1><p class=\"muted\">DBN headers read from <span class=\"mono\">{}</span> (read-only). {} file(s).</p>{callout}\
          <div class=\"wrap\"><table class=\"responsive\"><thead><tr><th>Dataset / schema</th><th>Date</th><th>Symbols</th>\
          <th>Records</th><th>ts_event span (UTC)</th><th>Size</th><th>Path</th><th>Last run</th><th></th></tr></thead>\
          <tbody>{rows}</tbody></table></div>",
