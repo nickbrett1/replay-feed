@@ -756,7 +756,14 @@ fn list_datasets(app: &Arc<App>) -> Vec<DatasetInfo> {
             continue;
         };
         let rel = rel.to_string_lossy().replace('\\', "/");
-        out.push(dataset_info(app, &p, &rel));
+        let info = dataset_info(app, &p, &rel);
+        // Hide files that are not real DBN streams (e.g. ASCII stub
+        // placeholders left by an unpopulated download request): the UI
+        // lists runnable datasets, not every file that happens to end in
+        // .dbn.zst.
+        if info.valid {
+            out.push(info);
+        }
     }
     out.sort_by(|a, b| a.rel.cmp(&b.rel));
     out
