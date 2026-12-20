@@ -42,7 +42,7 @@ replay-feed producer --file <path> --run-dir <dir> [options]
   --file <path>                 .dbn.zst file (schema mbo)
   --run-dir <dir>               artifact directory (run.json, metrics.jsonl, producer.jsonl)
   --speed <factor|inf>          default 1 (realtime); inf = unpaced
-  --timestamp ts_event|ts_recv  pacing timestamp, default ts_event
+  --timestamp ts_recv|ts_event  pacing timestamp, default ts_recv
   --channel <uri>               default aeron:ipc
   --stream-id <id>              default 1001
   --aeron-dir <dir>             default /dev/shm/aeron-replay-feed
@@ -119,7 +119,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
     let mut file = None;
     let mut run_dir = None;
     let mut speed = Speed::Realtime(1.0);
-    let mut timestamp = TimestampField::TsEvent;
+    let mut timestamp = TimestampField::TsRecv;
     let mut channel = "aeron:ipc".to_string();
     let mut stream_id = 1001i32;
     let mut aeron_dir = "/dev/shm/aeron-replay-feed".to_string();
@@ -697,4 +697,21 @@ fn execute(a: &Args, running: &Value) -> Result<Outcome, String> {
         t0_ns,
         consumer_drained,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_pacing_timestamp_is_ts_recv() {
+        let a = parse_args(&[
+            "--file".to_string(),
+            "/tmp/x.dbn.zst".to_string(),
+            "--run-dir".to_string(),
+            "/tmp/run".to_string(),
+        ])
+        .expect("parse");
+        assert_eq!(a.timestamp, TimestampField::TsRecv);
+    }
 }

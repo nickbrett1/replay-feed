@@ -935,7 +935,7 @@ fn page_new(app: &Arc<App>, query: &BTreeMap<String, String>) -> Response {
          <option value=\"inf\">unpaced (∞, max throughput)</option>\
          </select>\
          <label for=\"timestamp\">Pacing timestamp</label>\
-         <select id=\"timestamp\" name=\"timestamp\"><option value=\"ts_event\">ts_event (default)</option><option value=\"ts_recv\">ts_recv</option></select>\
+         <select id=\"timestamp\" name=\"timestamp\"><option value=\"ts_recv\">ts_recv (default)</option><option value=\"ts_event\">ts_event</option></select>\
          <label for=\"start_seq\">Start seq (optional)</label>\
          <input type=\"number\" id=\"start_seq\" name=\"start_seq\" min=\"0\" placeholder=\"0\">\
          <label for=\"max_records\">Max records (optional)</label>\
@@ -1040,7 +1040,7 @@ fn start_run(app: &Arc<App>, form: &BTreeMap<String, String>) -> Result<String, 
     let timestamp = form
         .get("timestamp")
         .map(String::as_str)
-        .unwrap_or("ts_event");
+        .unwrap_or("ts_recv");
     if timestamp != "ts_event" && timestamp != "ts_recv" {
         return Err("timestamp must be ts_event or ts_recv".to_string());
     }

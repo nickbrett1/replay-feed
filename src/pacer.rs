@@ -1,7 +1,8 @@
 //! Pacing arithmetic and clock injection (build steps §9.2–§9.3).
 //!
 //! The pacing loop uses absolute `clock_nanosleep(CLOCK_MONOTONIC,
-//! TIMER_ABSTIME)` and a target derived from `ts_event`. The arithmetic and the
+//! TIMER_ABSTIME)` and a target derived from the pacing timestamp (default
+//! `ts_recv`, the archive's sort order). The arithmetic and the
 //! sleep decision are testable with a fake clock; the end-to-end numbers come
 //! from a real Aeron run (shape A has no fake-publisher seam).
 
