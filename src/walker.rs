@@ -2,8 +2,10 @@
 //!
 //! This is the only module that knows the file format. The pacer receives
 //! already-decoded records and never parses DBN. Records are yielded in file
-//! order, which is timestamp order for the archive; a non-monotonic stream is
-//! rejected loudly rather than silently reordered or truncated.
+//! order, which is `ts_recv` order for the archive. `ts_event` is the exchange
+//! timestamp and is *not* guaranteed monotonic in a `ts_recv`-sorted file (two
+//! instruments' events can interleave with tiny inversions), so only `ts_recv`
+//! is checked here; pacing handles non-monotonic `ts_event` by clamping.
 
 use std::fs::File;
 use std::io::BufReader;
@@ -30,7 +32,7 @@ pub struct Walker {
     decoder: DynDecoder<'static, BufReader<File>>,
     path: String,
     next_seq: u64,
-    last_ts_event: Option<u64>,
+    last_ts_recv: Option<u64>,
 }
 
 impl Walker {
@@ -53,7 +55,7 @@ impl Walker {
             decoder,
             path: path.display().to_string(),
             next_seq: 0,
-            last_ts_event: None,
+            last_ts_recv: None,
         })
     }
 
@@ -68,17 +70,16 @@ impl Walker {
         };
 
         let ts_event_ns = rec.hd.ts_event;
-        if let Some(prev) = self.last_ts_event {
-            if ts_event_ns < prev {
+        let ts_recv_ns = rec.ts_recv;
+        if let Some(prev) = self.last_ts_recv {
+            if ts_recv_ns < prev {
                 return Err(format!(
-                    "{}: records are not in ts_event order at seq {}: {} < {}",
-                    self.path, self.next_seq, ts_event_ns, prev
+                    "{}: records are not in ts_recv order at seq {}: {} < {}",
+                    self.path, self.next_seq, ts_recv_ns, prev
                 ));
             }
         }
-        self.last_ts_event = Some(ts_event_ns);
-
-        let ts_recv_ns = rec.ts_recv;
+        self.last_ts_recv = Some(ts_recv_ns);
         let payload = rec.as_ref().to_vec();
         let seq = self.next_seq;
         self.next_seq += 1;
@@ -96,30 +97,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn walker_reads_real_file_in_ts_event_order() {
+    fn walker_reads_real_file_in_ts_recv_order() {
         let path = "/tmp/real-archive/raw/XNAS-20260807-RACSR4FYD8/xnas-itch-20230914.mbo.dbn.zst";
         if !Path::new(path).exists() {
             return;
         }
         let mut w = Walker::open(path).expect("open");
         let mut n = 0u64;
-        let mut prev = 0u64;
-        let mut first = None;
-        let mut last = 0u64;
+        let mut prev_recv = 0u64;
+        let mut first_recv = None;
+        let mut last_recv = 0u64;
         while let Some(rec) = w.next_record().expect("decode") {
             assert_eq!(rec.seq, n);
             if n > 0 {
-                assert!(rec.ts_event_ns >= prev);
+                assert!(rec.ts_recv_ns >= prev_recv);
             } else {
-                first = Some(rec.ts_event_ns);
+                first_recv = Some(rec.ts_recv_ns);
             }
             assert_eq!(rec.payload.len(), std::mem::size_of::<MboMsg>());
-            prev = rec.ts_event_ns;
-            last = rec.ts_event_ns;
+            prev_recv = rec.ts_recv_ns;
+            last_recv = rec.ts_recv_ns;
             n += 1;
         }
         assert_eq!(n, 19_764, "test file has 19,764 MBO records");
-        assert!(first.unwrap() <= last);
+        assert!(first_recv.unwrap() <= last_recv);
     }
 
     #[test]

@@ -475,6 +475,7 @@ fn execute(a: &Args, running: &Value) -> Result<Outcome, String> {
     let mut first_offer_ns: Option<i64> = None;
     let mut last_target_ns = t0_ns;
     let mut first_target_ns: Option<i64> = None;
+    let mut last_pacing_ts: Option<u64> = None;
     let mut aborted = false;
 
     loop {
@@ -493,7 +494,12 @@ fn execute(a: &Args, running: &Value) -> Result<Outcome, String> {
             break;
         }
 
-        let ts_ns = a.timestamp.of(rec.ts_event_ns, rec.ts_recv_ns);
+        // DBN archives are ts_recv-ordered, so ts_event (and thus a ts_event
+        // pacing field) can step backwards by a few microseconds. Never let a
+        // pacing target move backwards: clamp to the previous pacing timestamp.
+        let raw_ts = a.timestamp.of(rec.ts_event_ns, rec.ts_recv_ns);
+        let ts_ns = last_pacing_ts.map_or(raw_ts, |prev| raw_ts.max(prev));
+        last_pacing_ts = Some(ts_ns);
         let wait = pacer.wait_for(ts_ns);
         if !a.speed.is_unpaced() && wait.wake_lag_ns > 0 {
             throttle_gaps += 1;
