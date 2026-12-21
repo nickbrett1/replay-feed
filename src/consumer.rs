@@ -13,7 +13,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusteron_client::*;
 
-use crate::artifacts::{read_run_status, CONSUMER_JSONL};
+use crate::artifacts::{
+    append_metrics_line, read_run_status, write_json_atomic, CONSUMER_JSONL,
+    CONSUMER_PROGRESS_JSON, DEFAULT_TRACE_RECORDS,
+};
 use crate::pacer::monotonic_now_ns;
 
 const USAGE: &str = "\
@@ -26,6 +29,8 @@ replay-feed consumer --run-dir <dir> [options]
   --idle-timeout-ms <ms>      idle after producer exit before exiting (default 1000)
   --startup-timeout-ms <ms>   fail if no fragment arrives in this time (default 20000)
   --fragment-limit <n>        poll fragment limit (default 64)
+  --trace-records <n>         cap consumer.jsonl lines; 0 = unlimited
+                              (default 100000)
   --help
 ";
 
@@ -37,6 +42,7 @@ struct Args {
     idle_timeout_ms: u64,
     startup_timeout_ms: u64,
     fragment_limit: usize,
+    trace_records: u64,
 }
 
 fn parse_args(argv: &[String]) -> Result<Args, String> {
@@ -52,6 +58,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         idle_timeout_ms: 1000,
         startup_timeout_ms: 20_000,
         fragment_limit: 64,
+        trace_records: DEFAULT_TRACE_RECORDS,
     };
     let mut have_run_dir = false;
     let mut i = 0;
@@ -89,6 +96,11 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
                 a.fragment_limit = val(&mut i)?
                     .parse()
                     .map_err(|_| "--fragment-limit must be an integer")?
+            }
+            "--trace-records" => {
+                a.trace_records = val(&mut i)?
+                    .parse()
+                    .map_err(|_| "--trace-records must be an integer")?
             }
             other => return Err(format!("unknown argument {other}")),
         }
@@ -162,6 +174,7 @@ fn run_inner(argv: &[String]) -> Result<i32, String> {
     let startup_timeout_ns = a.startup_timeout_ms as i64 * 1_000_000;
     let mut seq = 0u64;
     let mut received = 0u64;
+    let mut trace_written = 0u64;
     let mut last_rx_ns = start_ns;
     let mut last_status_check_ns = start_ns;
     let mut producer_done = false;
@@ -174,11 +187,15 @@ fn run_inner(argv: &[String]) -> Result<i32, String> {
                     let read_ns = monotonic_now_ns();
                     let position = header.position();
                     if write_error.is_none() {
-                        if let Err(e) = writeln!(
-                            out,
-                            "{{\"seq\":{seq},\"position\":{position},\"read_ns\":{read_ns}}}"
-                        ) {
-                            write_error = Some(format!("writing consumer.jsonl: {e}"));
+                        if a.trace_records == 0 || trace_written < a.trace_records {
+                            if let Err(e) = writeln!(
+                                out,
+                                "{{\"seq\":{seq},\"position\":{position},\"read_ns\":{read_ns}}}"
+                            ) {
+                                write_error = Some(format!("writing consumer.jsonl: {e}"));
+                            } else {
+                                trace_written += 1;
+                            }
                         }
                         seq += 1;
                         received += 1;
@@ -199,6 +216,14 @@ fn run_inner(argv: &[String]) -> Result<i32, String> {
         let now = monotonic_now_ns();
         if now - last_status_check_ns >= 100_000_000 {
             last_status_check_ns = now;
+            // Tiny progress marker: the producer waits for this instead of
+            // counting trace lines (which are capped).
+            let progress = serde_json::json!({
+                "received": received,
+                "seq": seq,
+                "trace_written": trace_written,
+            });
+            let _ = write_json_atomic(&a.run_dir, CONSUMER_PROGRESS_JSON, &progress);
             if let Some(status) = read_run_status(&a.run_dir) {
                 if status != "running" {
                     producer_done = true;
@@ -232,7 +257,15 @@ fn run_inner(argv: &[String]) -> Result<i32, String> {
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
 
+    let final_progress = serde_json::json!({
+        "received": received,
+        "seq": seq,
+        "trace_written": trace_written,
+    });
+    let _ = write_json_atomic(&a.run_dir, CONSUMER_PROGRESS_JSON, &final_progress);
+
     let summary = serde_json::json!({
+        "record": "consumer_summary",
         "role": "consumer",
         "received": received,
         "seq_count": seq,
@@ -240,7 +273,15 @@ fn run_inner(argv: &[String]) -> Result<i32, String> {
         "ended_unix_ms": ended_unix_ms,
         "idle_timeout_ms": a.idle_timeout_ms,
         "producer_done": producer_done,
+        "record_trace": {
+            "limit": a.trace_records,
+            "written": trace_written,
+            "total": received,
+            "sampled": a.trace_records != 0 && trace_written < received,
+        },
     });
+    append_metrics_line(&a.run_dir, &summary)
+        .map_err(|e| format!("appending metrics.jsonl: {e}"))?;
     println!("{summary}");
     Ok(0)
 }

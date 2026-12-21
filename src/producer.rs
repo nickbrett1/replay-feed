@@ -18,8 +18,8 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::artifacts::{
-    append_metrics_line, count_lines, process_context, write_json_atomic, Dist, CONSUMER_JSONL,
-    PRODUCER_JSONL, RUN_JSON,
+    append_metrics_line, process_context, write_json_atomic, DistBuilder, CONSUMER_PROGRESS_JSON,
+    DEFAULT_TRACE_RECORDS, PRODUCER_JSONL, RUN_JSON,
 };
 use crate::pacer::{get_timer_slack_ns, set_timer_slack_ns, Clock, Pacer, Speed, SystemClock};
 use crate::walker::Walker;
@@ -50,6 +50,8 @@ replay-feed producer --file <path> --run-dir <dir> [options]
   --max-drift-ms <ms>           drift growth that fails the run, default 100
   --start-seq <n>               skip first n file records (default 0)
   --max-records <n>             emit at most n records (default all)
+  --trace-records <n>           cap producer.jsonl lines; 0 = unlimited
+                                (default 100000)
   --exit-grace-ms <ms>          wait after complete so consumer can idle-exit, default 1500
   --image-digest <digest>       container image digest recorded in run.json (console)
   --consumer-cpuset <cpuset>    consumer cpuset recorded in run.json (console)
@@ -104,6 +106,7 @@ struct Args {
     max_drift_ms: f64,
     start_seq: u64,
     max_records: Option<u64>,
+    trace_records: u64,
     exit_grace_ms: u64,
     connected_timeout_ms: u64,
     flush_every: u64,
@@ -127,6 +130,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
     let mut max_drift_ms = 100.0f64;
     let mut start_seq = 0u64;
     let mut max_records = None;
+    let mut trace_records = DEFAULT_TRACE_RECORDS;
     let mut exit_grace_ms = 1500u64;
     let mut connected_timeout_ms = 20_000u64;
     let mut flush_every = 1000u64;
@@ -179,6 +183,11 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
                         .map_err(|_| "--max-records must be an integer")?,
                 )
             }
+            "--trace-records" => {
+                trace_records = val(&mut i)?
+                    .parse()
+                    .map_err(|_| "--trace-records must be an integer")?
+            }
             "--exit-grace-ms" => {
                 exit_grace_ms = val(&mut i)?
                     .parse()
@@ -213,6 +222,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         max_drift_ms,
         start_seq,
         max_records,
+        trace_records,
         exit_grace_ms,
         connected_timeout_ms,
         flush_every: flush_every.max(1),
@@ -278,13 +288,17 @@ fn launch_driver(dir: &str) -> Result<rusteron_media_driver::EmbeddedMediaDriver
     Ok(AeronDriver::launch_embedded_guard(ctx, false))
 }
 
+/// Wait until the consumer reports it has received `expected` records via its
+/// tiny progress file (not by counting trace lines, which are capped).
 fn wait_for_consumer_drain(dir: &Path, expected: u64, timeout_ms: u64) -> bool {
-    let path = dir.join(CONSUMER_JSONL);
+    let path = dir.join(CONSUMER_PROGRESS_JSON);
     let deadline = std::time::Instant::now() + Duration::from_millis(timeout_ms);
     while std::time::Instant::now() < deadline {
-        if let Ok(n) = count_lines(&path) {
-            if n >= expected {
-                return true;
+        if let Ok(text) = fs::read_to_string(&path) {
+            if let Ok(v) = serde_json::from_str::<Value>(&text) {
+                if v.get("received").and_then(Value::as_u64).unwrap_or(0) >= expected {
+                    return true;
+                }
             }
         }
         std::thread::sleep(Duration::from_millis(10));
@@ -345,6 +359,8 @@ fn run_inner(argv: &[String]) -> Result<i32, String> {
         "max_drift_ms": a.max_drift_ms,
         "start_seq": a.start_seq,
         "max_records": a.max_records,
+        "trace_records": a.trace_records,
+        "trace_policy": if a.trace_records == 0 { "unlimited" } else { "first_n" },
         "started_unix_ms": unix_ms(),
     });
     if let Some(obj) = params.as_object_mut() {
@@ -463,8 +479,11 @@ fn execute(a: &Args, running: &Value) -> Result<Outcome, String> {
     let mut emitted = 0u64;
     let mut seq = 0u64;
     let mut next_record = pending.take();
-    let mut lags: Vec<i64> = Vec::new();
-    let mut overshoot_samples: Vec<i64> = Vec::new();
+    let mut lags = DistBuilder::default();
+    let mut overshoot_samples = DistBuilder::default();
+    let mut first_lag_ns: Option<i64> = None;
+    let mut last_lag_ns: Option<i64> = None;
+    let mut trace_written = 0u64;
     let mut throttle_gaps = 0u64;
     let mut backpressure_episodes = 0u64;
     let mut backpressure_stall_ns = 0i64;
@@ -543,6 +562,10 @@ fn execute(a: &Args, running: &Value) -> Result<Outcome, String> {
         let target_ns = wait.target_ns;
         let lag_ns = offer_return_ns - target_ns;
         lags.push(lag_ns);
+        if first_lag_ns.is_none() {
+            first_lag_ns = Some(lag_ns);
+        }
+        last_lag_ns = Some(lag_ns);
         if lag_ns > max_lag_ns {
             max_lag_ns = lag_ns;
         }
@@ -553,12 +576,15 @@ fn execute(a: &Args, running: &Value) -> Result<Outcome, String> {
         last_offer_ns = offer_return_ns;
         last_target_ns = target_ns;
 
-        writeln!(
-            out,
-            "{{\"seq\":{seq},\"ts_event\":{},\"target_ns\":{target_ns},\"offer_return_ns\":{offer_return_ns},\"position\":{position}}}",
-            rec.ts_event_ns
-        )
-        .map_err(|e| format!("writing producer.jsonl: {e}"))?;
+        if a.trace_records == 0 || trace_written < a.trace_records {
+            writeln!(
+                out,
+                "{{\"seq\":{seq},\"ts_event\":{},\"target_ns\":{target_ns},\"offer_return_ns\":{offer_return_ns},\"position\":{position}}}",
+                rec.ts_event_ns
+            )
+            .map_err(|e| format!("writing producer.jsonl: {e}"))?;
+            trace_written += 1;
+        }
 
         seq += 1;
         emitted += 1;
@@ -593,11 +619,12 @@ fn execute(a: &Args, running: &Value) -> Result<Outcome, String> {
         true
     };
 
-    let lag_dist = Dist::from_samples(&lags);
-    let overshoot_dist = Dist::from_samples(&overshoot_samples);
-    let first_lag = lags.first().copied().unwrap_or(0);
-    let last_lag = lags.last().copied().unwrap_or(0);
-    let drift_ns = if a.speed.is_unpaced() || lags.len() < 2 {
+    let lag_count = lags.len();
+    let lag_dist = lags.finish();
+    let overshoot_dist = overshoot_samples.finish();
+    let first_lag = first_lag_ns.unwrap_or(0);
+    let last_lag = last_lag_ns.unwrap_or(0);
+    let drift_ns = if a.speed.is_unpaced() || lag_count < 2 {
         0
     } else {
         last_lag - first_lag
@@ -640,6 +667,12 @@ fn execute(a: &Args, running: &Value) -> Result<Outcome, String> {
         "elapsed_ns": elapsed_ns,
         "consumer_drained": consumer_drained,
         "aborted": aborted,
+        "record_trace": {
+            "limit": a.trace_records,
+            "written": trace_written,
+            "total": emitted,
+            "sampled": a.trace_records != 0 && trace_written < emitted,
+        },
     });
     append_metrics_line(&a.run_dir, &summary)
         .map_err(|e| format!("appending metrics.jsonl: {e}"))?;

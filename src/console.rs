@@ -23,8 +23,12 @@ use dbn::decode::{DbnMetadata, DecodeRecord, DynDecoder};
 use dbn::{MboMsg, VersionUpgradePolicy};
 use serde_json::{json, Value};
 
-use crate::analyze::ensure_analysis;
-use crate::artifacts::{read_run_json, CONSUMER_JSONL, METRICS_JSONL, PRODUCER_JSONL, RUN_JSON};
+use crate::analyze::{
+    compute_result, read_existing_analysis, validate_inputs, DEFAULT_MAX_INPUT_BYTES,
+};
+use crate::artifacts::{
+    append_metrics_line, read_run_json, CONSUMER_JSONL, METRICS_JSONL, PRODUCER_JSONL, RUN_JSON,
+};
 
 const USAGE: &str = "\
 replay-feed console [options]
@@ -114,6 +118,11 @@ struct App {
     cfg: Config,
     live: Mutex<Option<String>>,
     datasets_cache: Mutex<HashMap<String, (u64, u64, DatasetInfo)>>,
+    /// Single global slot for the background offline analysis job.
+    analysis_slot: Mutex<Option<String>>,
+    /// Runs whose background analysis already failed, so page refreshes do
+    /// not respawn it in a tight loop.
+    analysis_failed: Mutex<HashMap<String, String>>,
 }
 
 pub fn run(argv: &[String]) -> i32 {
@@ -135,6 +144,8 @@ pub fn run(argv: &[String]) -> i32 {
         cfg,
         live: Mutex::new(None),
         datasets_cache: Mutex::new(HashMap::new()),
+        analysis_slot: Mutex::new(None),
+        analysis_failed: Mutex::new(HashMap::new()),
     });
     let listener = match TcpListener::bind(&app.cfg.bind) {
         Ok(l) => l,
@@ -1288,6 +1299,7 @@ struct RunRow {
     drift_fail: Option<bool>,
     lag_p99_ns: Option<i64>,
     transport_p50_ns: Option<i64>,
+    unpaced: bool,
     error: Option<String>,
     reason: Option<String>,
 }
@@ -1343,6 +1355,24 @@ fn read_run_row(run_dir: &Path, id: &str) -> Option<RunRow> {
         .as_ref()
         .and_then(|a| a.pointer("/transport_cost_ns/p50_ns"))
         .and_then(Value::as_i64);
+    let unpaced = summary
+        .as_ref()
+        .and_then(|s| s.get("pacing_mode"))
+        .and_then(Value::as_str)
+        .map(|m| m == "unpaced")
+        .or_else(|| {
+            params
+                .get("pacing_mode")
+                .and_then(Value::as_str)
+                .map(|m| m == "unpaced")
+        })
+        .or_else(|| {
+            params
+                .get("speed")
+                .and_then(Value::as_str)
+                .map(|s| s == "inf")
+        })
+        .unwrap_or(false);
     Some(RunRow {
         id: id.to_string(),
         status: doc
@@ -1369,6 +1399,7 @@ fn read_run_row(run_dir: &Path, id: &str) -> Option<RunRow> {
         drift_fail,
         lag_p99_ns,
         transport_p50_ns,
+        unpaced,
         error: doc
             .get("error")
             .and_then(Value::as_str)
@@ -1449,8 +1480,17 @@ fn page_runs(app: &Arc<App>, query: &BTreeMap<String, String>) -> Response {
                 )
             })
             .unwrap_or_else(|| "—".to_string());
-        let lag = r.lag_p99_ns.map(fmt_us).unwrap_or_else(|| "—".to_string());
+        let lag = if r.unpaced {
+            "— (unpaced)".to_string()
+        } else {
+            r.lag_p99_ns.map(fmt_us).unwrap_or_else(|| "—".to_string())
+        };
         let transport = fmt_opt_us(r.transport_p50_ns);
+        let when = if r.started_unix_ms > 0 {
+            fmt_ms(r.started_unix_ms)
+        } else {
+            "—".to_string()
+        };
         let drift = match (r.drift_ns, r.drift_fail) {
             (Some(d), Some(fail)) => format!(
                 "{:.3} ms{}",
@@ -1477,13 +1517,15 @@ fn page_runs(app: &Arc<App>, query: &BTreeMap<String, String>) -> Response {
             .map(|s| format!(" <span class=\"muted\">{}</span>", esc(s)))
             .unwrap_or_default();
         rows.push_str(&format!(
-            "<tr><td data-label=\"Run\" class=\"mono\"><a href=\"/runs/{id}\">{id}</a></td>\
+            "<tr><td data-label=\"When (UTC)\" class=\"mono\">{when}</td>\
+             <td data-label=\"Run\" class=\"mono\"><a href=\"/runs/{id}\">{id}</a></td>\
              <td data-label=\"File\" class=\"mono\">{file_cell}</td><td data-label=\"Speed\">{speed}</td>\
              <td data-label=\"Records\">{records}</td>\
              <td data-label=\"Status\"><span class=\"badge {status}\">{status}</span>{status_extra}</td>\
              <td data-label=\"Drift\" class=\"mono\">{drift}</td><td data-label=\"Lag p99\" class=\"mono\">{lag}</td>\
              <td data-label=\"Transport p50\" class=\"mono\">{transport}</td>\
              <td data-label=\"Duration\" class=\"mono\">{duration}</td></tr>",
+            when = when,
             id = esc(&r.id),
             file_cell = file_cell,
             speed = esc(&r.speed),
@@ -1499,7 +1541,7 @@ fn page_runs(app: &Arc<App>, query: &BTreeMap<String, String>) -> Response {
         ));
     }
     if rows.is_empty() {
-        rows = "<tr><td colspan=\"9\" class=\"muted\">No runs yet. Pick a dataset and press Run.</td></tr>".to_string();
+        rows = "<tr><td colspan=\"10\" class=\"muted\">No runs yet. Pick a dataset and press Run.</td></tr>".to_string();
     }
     let filter_note = filter
         .as_deref()
@@ -1512,7 +1554,7 @@ fn page_runs(app: &Arc<App>, query: &BTreeMap<String, String>) -> Response {
         .unwrap_or_default();
     let body = format!(
         "<h1>Runs {filter_note}</h1><p class=\"muted\">{} run(s) under <span class=\"mono\">{}</span>.</p>\
-         <div class=\"wrap\"><table class=\"responsive\"><thead><tr><th>Run</th><th>File</th><th>Speed</th><th>Records</th>\
+         <div class=\"wrap\"><table class=\"responsive\"><thead><tr><th>When (UTC)</th><th>Run</th><th>File</th><th>Speed</th><th>Records</th>\
          <th>Status</th><th>Drift</th><th>Lag p99</th><th>Transport p50</th><th>Duration</th></tr></thead>\
          <tbody>{rows}</tbody></table></div>",
         all.len(),
@@ -1531,6 +1573,101 @@ fn kv(doc: &Value, path: &str) -> String {
         Some(Value::Null) | None => "—".to_string(),
         Some(other) => other.to_string(),
     }
+}
+
+/// Kick off the offline analysis in a background thread (never inside the
+/// HTTP handler), capped to one concurrent job, and report a UI notice while
+/// it runs or if it was refused/failed.
+fn ensure_analysis_async(app: &Arc<App>, run_id: &str, run_dir: &Path) -> Option<(String, bool)> {
+    if read_existing_analysis(run_dir).is_some() {
+        return None;
+    }
+    if let Ok(failed) = app.analysis_failed.lock() {
+        if let Some(err) = failed.get(run_id) {
+            return Some((
+                format!(
+                    "Background analysis failed: <span class=\"mono\">{}</span>",
+                    esc(err)
+                ),
+                false,
+            ));
+        }
+    }
+    let mut slot = app.analysis_slot.lock().ok()?;
+    if let Some(current) = slot.clone() {
+        if current == run_id {
+            return Some(("Offline analysis running in background…".to_string(), true));
+        }
+        return Some((
+            format!(
+                "Offline analysis queued: another analysis ({}) is running.",
+                esc(&current)
+            ),
+            true,
+        ));
+    }
+    if let Err(e) = validate_inputs(run_dir, DEFAULT_MAX_INPUT_BYTES) {
+        return Some((format!("Offline analysis refused: {}", esc(&e)), false));
+    }
+    *slot = Some(run_id.to_string());
+    drop(slot);
+
+    let app_bg = Arc::clone(app);
+    let run_id_bg = run_id.to_string();
+    let run_dir_bg = run_dir.to_path_buf();
+    let started_ms = now_ms();
+    let _ = append_metrics_line(
+        &run_dir_bg,
+        &json!({
+            "record": "analysis_job",
+            "run_id": run_id_bg,
+            "status": "started",
+            "started_unix_ms": started_ms,
+            "max_input_bytes": DEFAULT_MAX_INPUT_BYTES,
+        }),
+    );
+    std::thread::spawn(move || {
+        let t0 = std::time::Instant::now();
+        let result = compute_result(&run_dir_bg);
+        match result {
+            Ok(r) => {
+                let _ = append_metrics_line(&run_dir_bg, &r.summary);
+                let _ = append_metrics_line(
+                    &run_dir_bg,
+                    &json!({
+                        "record": "analysis_job",
+                        "run_id": run_id_bg,
+                        "status": "ok",
+                        "elapsed_ms": t0.elapsed().as_millis(),
+                        "matched": r.summary["matched"],
+                        "seqs_produced": r.summary["seqs_produced"],
+                        "seqs_consumed": r.summary["seqs_consumed"],
+                    }),
+                );
+            }
+            Err(e) => {
+                if let Ok(mut failed) = app_bg.analysis_failed.lock() {
+                    failed.insert(run_id_bg.clone(), e.clone());
+                }
+                let _ = append_metrics_line(
+                    &run_dir_bg,
+                    &json!({
+                        "record": "analysis_job",
+                        "run_id": run_id_bg,
+                        "status": "failed",
+                        "elapsed_ms": t0.elapsed().as_millis(),
+                        "error": e,
+                    }),
+                );
+            }
+        }
+        if let Ok(mut slot) = app_bg.analysis_slot.lock() {
+            if slot.as_deref() == Some(run_id_bg.as_str()) {
+                *slot = None;
+            }
+        }
+    });
+    Some(("Offline analysis started in background…".to_string(), true))
 }
 
 fn page_run_detail(app: &Arc<App>, run_id: &str) -> Response {
@@ -1559,12 +1696,40 @@ fn page_run_detail(app: &Arc<App>, run_id: &str) -> Response {
         .to_string();
     let is_live = status == "running" || status == "starting";
 
+    let mut analysis_notice = String::new();
     if !is_live && run_dir.join(PRODUCER_JSONL).is_file() && run_dir.join(CONSUMER_JSONL).is_file()
     {
-        let _ = ensure_analysis(&run_dir);
+        if let Some((msg, refresh)) = ensure_analysis_async(app, run_id, &run_dir) {
+            analysis_notice = format!(
+                "<div class=\"notice\">{msg}{}</div>",
+                if refresh {
+                    " <meta http-equiv=\"refresh\" content=\"2\">"
+                } else {
+                    ""
+                }
+            );
+        }
     }
     let (summary, analysis) = metric_records(&run_dir);
     let params = doc.get("params").cloned().unwrap_or_else(|| json!({}));
+    let unpaced = summary
+        .as_ref()
+        .and_then(|s| s.get("pacing_mode"))
+        .and_then(Value::as_str)
+        .map(|m| m == "unpaced")
+        .or_else(|| {
+            params
+                .get("pacing_mode")
+                .and_then(Value::as_str)
+                .map(|m| m == "unpaced")
+        })
+        .or_else(|| {
+            params
+                .get("speed")
+                .and_then(Value::as_str)
+                .map(|s| s == "inf")
+        })
+        .unwrap_or(false);
 
     let card = |k: &str, v: String, s: String| {
         format!(
@@ -1577,16 +1742,27 @@ fn page_run_detail(app: &Arc<App>, run_id: &str) -> Response {
     let mut cards = String::new();
     if let Some(sum) = &summary {
         let lag = &sum["metric1_lag_ns"];
-        cards.push_str(&card(
-            "Metric 1 · lag p50",
-            fmt_opt_us(lag.get("p50_ns").and_then(Value::as_i64)),
-            format!(
-                "p99 {} · p999 {} · max {}",
-                fmt_us(lag["p99_ns"].as_i64().unwrap_or(0)),
-                fmt_us(lag["p999_ns"].as_i64().unwrap_or(0)),
-                fmt_us(lag["max_ns"].as_i64().unwrap_or(0))
-            ),
-        ));
+        if unpaced {
+            cards.push_str(&card(
+                "Metric 1 · lag",
+                "n/a".to_string(),
+                format!(
+                    "unpaced run — max {} is elapsed time from t0, not wake accuracy",
+                    fmt_us(lag["max_ns"].as_i64().unwrap_or(0))
+                ),
+            ));
+        } else {
+            cards.push_str(&card(
+                "Metric 1 · lag p50",
+                fmt_opt_us(lag.get("p50_ns").and_then(Value::as_i64)),
+                format!(
+                    "p99 {} · p999 {} · max {}",
+                    fmt_us(lag["p99_ns"].as_i64().unwrap_or(0)),
+                    fmt_us(lag["p999_ns"].as_i64().unwrap_or(0)),
+                    fmt_us(lag["max_ns"].as_i64().unwrap_or(0))
+                ),
+            ));
+        }
         let drift = &sum["metric2_drift"];
         let evaluated = drift["evaluated"].as_bool().unwrap_or(false);
         let drift_fail = drift["drift_fail"].as_bool().unwrap_or(false);
@@ -1634,23 +1810,48 @@ fn page_run_detail(app: &Arc<App>, run_id: &str) -> Response {
         ));
     }
     if let Some(a) = &analysis {
-        cards.push_str(&card(
-            "Metric 4 · end-to-end p50",
-            fmt_opt_us(a.pointer("/e2e_latency_ns/p50_ns").and_then(Value::as_i64)),
+        let sampled_note = if a["trace_sampled"].as_bool().unwrap_or(false) {
             format!(
-                "p99 {} · max {}",
-                fmt_us(
-                    a.pointer("/e2e_latency_ns/p99_ns")
-                        .and_then(Value::as_i64)
-                        .unwrap_or(0)
+                " · sampled trace (first {})",
+                a["trace_records_limit"].as_u64().unwrap_or(0)
+            )
+        } else {
+            String::new()
+        };
+        if unpaced {
+            cards.push_str(&card(
+                "Metric 4 · end-to-end",
+                "n/a".to_string(),
+                format!(
+                    "unpaced run — max {} includes replay wall time{}",
+                    fmt_us(
+                        a.pointer("/e2e_latency_ns/max_ns")
+                            .and_then(Value::as_i64)
+                            .unwrap_or(0)
+                    ),
+                    sampled_note
                 ),
-                fmt_us(
-                    a.pointer("/e2e_latency_ns/max_ns")
-                        .and_then(Value::as_i64)
-                        .unwrap_or(0)
-                )
-            ),
-        ));
+            ));
+        } else {
+            cards.push_str(&card(
+                "Metric 4 · end-to-end p50",
+                fmt_opt_us(a.pointer("/e2e_latency_ns/p50_ns").and_then(Value::as_i64)),
+                format!(
+                    "p99 {} · max {}{}",
+                    fmt_us(
+                        a.pointer("/e2e_latency_ns/p99_ns")
+                            .and_then(Value::as_i64)
+                            .unwrap_or(0)
+                    ),
+                    fmt_us(
+                        a.pointer("/e2e_latency_ns/max_ns")
+                            .and_then(Value::as_i64)
+                            .unwrap_or(0)
+                    ),
+                    sampled_note
+                ),
+            ));
+        }
         cards.push_str(&card(
             "Transport p50",
             fmt_opt_us(
@@ -1658,14 +1859,15 @@ fn page_run_detail(app: &Arc<App>, run_id: &str) -> Response {
                     .and_then(Value::as_i64),
             ),
             format!(
-                "p99 {} · matched {} / produced {}",
+                "p99 {} · matched {} / produced {}{}",
                 fmt_us(
                     a.pointer("/transport_cost_ns/p99_ns")
                         .and_then(Value::as_i64)
                         .unwrap_or(0)
                 ),
                 a["matched"].as_u64().unwrap_or(0),
-                a["seqs_produced"].as_u64().unwrap_or(0)
+                a["seqs_produced"].as_u64().unwrap_or(0),
+                sampled_note
             ),
         ));
     }
@@ -1749,7 +1951,7 @@ fn page_run_detail(app: &Arc<App>, run_id: &str) -> Response {
         .join(" · ");
 
     let body = format!(
-        "<h1 class=\"mono\">{} <span class=\"badge {status}\">{status}</span></h1>{progress}\
+        "<h1 class=\"mono\">{} <span class=\"badge {status}\">{status}</span></h1>{progress}{analysis_notice}\
          <div class=\"cards\">{cards}</div>\
          <p>{artifacts}</p>\
          <h2>Run parameters</h2><dl>{top_rows}{params_rows}</dl>\
@@ -1863,6 +2065,13 @@ impl Docker {
         run_id: &str,
         role: &str,
     ) -> Result<String, String> {
+        // Hard memory caps (MemorySwap == Memory) so a runaway allocation is
+        // OOM-killed inside the container instead of swapping the host to death.
+        let mem_limit: u64 = if role == "producer" {
+            4 * 1024 * 1024 * 1024
+        } else {
+            2 * 1024 * 1024 * 1024
+        };
         let cfg = json!({
             "Image": image,
             "Entrypoint": ["/usr/local/bin/replay-feed"],
@@ -1875,6 +2084,8 @@ impl Docker {
                 "AutoRemove": false,
                 "IpcMode": "host",
                 "CpusetCpus": cpuset,
+                "Memory": mem_limit,
+                "MemorySwap": mem_limit,
                 "ShmSize": 2_147_483_648u64,
                 "CapAdd": ["SYS_NICE"],
                 "Ulimits": [

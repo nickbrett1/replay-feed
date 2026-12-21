@@ -2,7 +2,7 @@
 //! exact percentile summaries for the producer/consumer JSONL streams.
 
 use std::fs::{self, OpenOptions};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, Write};
 use std::path::Path;
 
 use serde_json::Value;
@@ -11,6 +11,15 @@ pub const RUN_JSON: &str = "run.json";
 pub const METRICS_JSONL: &str = "metrics.jsonl";
 pub const PRODUCER_JSONL: &str = "producer.jsonl";
 pub const CONSUMER_JSONL: &str = "consumer.jsonl";
+pub const CONSUMER_PROGRESS_JSON: &str = "consumer_progress.json";
+
+/// Default cap on per-record trace lines written to `producer.jsonl` and
+/// `consumer.jsonl` per run. 0 means unlimited (explicit opt-in only).
+pub const DEFAULT_TRACE_RECORDS: u64 = 100_000;
+
+/// Max samples kept by `DistBuilder`'s reservoir. Percentiles are computed
+/// over this bounded reservoir; count/min/max stay exact.
+pub const DIST_RESERVOIR_CAPACITY: usize = 100_000;
 
 /// Write a JSON document atomically (temp file then rename), so a watchtower
 /// kill can never leave a half-written `run.json`.
@@ -48,17 +57,6 @@ pub fn append_metrics_line(dir: &Path, value: &Value) -> io::Result<()> {
     f.flush()
 }
 
-pub fn count_lines(path: &Path) -> io::Result<u64> {
-    let f = fs::File::open(path)?;
-    let mut n = 0u64;
-    for line in BufReader::new(f).lines() {
-        if !line?.trim().is_empty() {
-            n += 1;
-        }
-    }
-    Ok(n)
-}
-
 /// Exact percentile (nearest-rank) over an unsorted sample. Used for the
 /// small v1 files where keeping every lag is fine.
 pub fn percentile(sorted: &[i64], p: f64) -> i64 {
@@ -81,6 +79,7 @@ pub struct Dist {
 }
 
 impl Dist {
+    #[cfg(test)]
     pub fn from_samples(samples: &[i64]) -> Self {
         if samples.is_empty() {
             return Self::default();
@@ -125,6 +124,89 @@ impl Dist {
     }
 }
 
+/// Bounded-memory distribution builder using reservoir sampling.
+///
+/// Keeps at most `capacity` samples (deterministic xorshift selection), while
+/// `count`, `min_ns` and `max_ns` remain exact. Memory is O(capacity)
+/// regardless of how many samples are pushed, so a 361M-record run cannot
+/// grow the process by gigabytes.
+#[derive(Clone, Debug)]
+pub struct DistBuilder {
+    capacity: usize,
+    samples: Vec<i64>,
+    count: u64,
+    min_ns: i64,
+    max_ns: i64,
+    rng: u64,
+}
+
+impl Default for DistBuilder {
+    fn default() -> Self {
+        Self::with_capacity(DIST_RESERVOIR_CAPACITY)
+    }
+}
+
+impl DistBuilder {
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            samples: Vec::new(),
+            count: 0,
+            min_ns: i64::MAX,
+            max_ns: i64::MIN,
+            rng: 0x9E37_79B9_7F4A_7C15,
+        }
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.rng;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.rng = x;
+        x
+    }
+
+    pub fn push(&mut self, value: i64) {
+        self.count += 1;
+        if self.count == 1 || value < self.min_ns {
+            self.min_ns = value;
+        }
+        if self.count == 1 || value > self.max_ns {
+            self.max_ns = value;
+        }
+        if self.samples.len() < self.capacity {
+            self.samples.push(value);
+        } else {
+            // Reservoir sampling (Algorithm R): replace a random slot with
+            // probability capacity / count.
+            let slot = (self.next_u64() % self.count) as usize;
+            if slot < self.capacity {
+                self.samples[slot] = value;
+            }
+        }
+    }
+
+    pub fn len(&self) -> u64 {
+        self.count
+    }
+
+    pub fn finish(mut self) -> Dist {
+        if self.count == 0 {
+            return Dist::default();
+        }
+        self.samples.sort_unstable();
+        Dist {
+            count: self.count,
+            min_ns: self.min_ns,
+            p50_ns: percentile(&self.samples, 50.0),
+            p99_ns: percentile(&self.samples, 99.0),
+            p999_ns: percentile(&self.samples, 99.9),
+            max_ns: self.max_ns,
+        }
+    }
+}
+
 /// Read `/proc/self/status`'s `Cpus_allowed_list` and the current CPU, for the
 /// run artifact's affinity record.
 pub fn process_context() -> Value {
@@ -160,4 +242,39 @@ pub fn process_context() -> Value {
         "hostname": hostname,
         "aarch64": cfg!(target_arch = "aarch64"),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dist_builder_keeps_count_min_max_exact_and_bounds_memory() {
+        let mut b = DistBuilder::with_capacity(10);
+        for v in 0..1000i64 {
+            b.push(v);
+        }
+        assert!(b.samples.len() <= 10);
+        assert_eq!(b.len(), 1000);
+        let d = b.finish();
+        assert_eq!(d.count, 1000);
+        assert_eq!(d.min_ns, 0);
+        assert_eq!(d.max_ns, 999);
+    }
+
+    #[test]
+    fn dist_builder_matches_exact_percentiles_when_under_capacity() {
+        let samples = [5i64, 1, 9, 3, 7];
+        let exact = Dist::from_samples(&samples);
+        let mut b = DistBuilder::with_capacity(10);
+        for v in samples {
+            b.push(v);
+        }
+        let got = b.finish();
+        assert_eq!(got.count, exact.count);
+        assert_eq!(got.min_ns, exact.min_ns);
+        assert_eq!(got.max_ns, exact.max_ns);
+        assert_eq!(got.p50_ns, exact.p50_ns);
+        assert_eq!(got.p99_ns, exact.p99_ns);
+    }
 }
