@@ -62,6 +62,13 @@ Two-process run: start this process, then `replay-feed consumer --run-dir <dir>`
 Aeron subscriber before pacing the first record.
 ";
 
+/// Minimum wall time between `progress` lines appended to metrics.jsonl.
+const PROGRESS_INTERVAL_NS: i64 = 1_000_000_000;
+
+fn progress_due(now_ns: i64, last_ns: i64, interval_ns: i64) -> bool {
+    now_ns.saturating_sub(last_ns) >= interval_ns
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum TimestampField {
     TsEvent,
@@ -495,6 +502,7 @@ fn execute(a: &Args, running: &Value) -> Result<Outcome, String> {
     let mut last_target_ns = t0_ns;
     let mut first_target_ns: Option<i64> = None;
     let mut last_pacing_ts: Option<u64> = None;
+    let mut last_progress_ns = t0_ns;
     let mut aborted = false;
 
     loop {
@@ -592,6 +600,11 @@ fn execute(a: &Args, running: &Value) -> Result<Outcome, String> {
         if emitted.is_multiple_of(a.flush_every) {
             out.flush()
                 .map_err(|e| format!("flushing producer.jsonl: {e}"))?;
+        }
+        // Throttle progress metrics by wall time rather than record count: an
+        // unpaced multi-hundred-million-record run would otherwise append
+        // hundreds of thousands of lines (tens of MB) to metrics.jsonl.
+        if progress_due(offer_return_ns, last_progress_ns, PROGRESS_INTERVAL_NS) {
             let progress = json!({
                 "record": "progress",
                 "seq": seq - 1,
@@ -603,6 +616,7 @@ fn execute(a: &Args, running: &Value) -> Result<Outcome, String> {
             });
             append_metrics_line(&a.run_dir, &progress)
                 .map_err(|e| format!("appending metrics.jsonl: {e}"))?;
+            last_progress_ns = offer_return_ns;
         }
     }
 
@@ -746,5 +760,16 @@ mod tests {
         ])
         .expect("parse");
         assert_eq!(a.timestamp, TimestampField::TsRecv);
+    }
+
+    #[test]
+    fn progress_is_throttled_by_wall_time() {
+        assert!(progress_due(1_000_000_000, 0, PROGRESS_INTERVAL_NS));
+        assert!(!progress_due(999_999_999, 0, PROGRESS_INTERVAL_NS));
+        assert!(progress_due(
+            1_500_000_000,
+            500_000_000,
+            PROGRESS_INTERVAL_NS
+        ));
     }
 }
