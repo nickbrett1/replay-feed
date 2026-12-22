@@ -499,6 +499,28 @@ fn esc(s: &str) -> String {
     out
 }
 
+/// Renders a UTC fallback timestamp that the browser replaces with the
+/// viewer's local time (server-rendered HTML cannot know the client timezone).
+fn time_tag(ms: u64) -> String {
+    let utc = fmt_ms(ms);
+    format!(
+        "<time data-unix-ms=\"{ms}\" datetime=\"{utc} UTC\" title=\"{utc} UTC\">{utc} UTC</time>"
+    )
+}
+
+const CLOCK_JS: &str = r#"<script>
+document.querySelectorAll('time[data-unix-ms]').forEach(function (t) {
+  var ms = Number(t.getAttribute('data-unix-ms'));
+  if (!isNaN(ms)) {
+    var d = new Date(ms);
+    t.textContent = d.toLocaleString(undefined, {
+      year: 'numeric', month: '2-digit', day: '2-digit',
+      hour: '2-digit', minute: '2-digit', second: '2-digit'
+    });
+  }
+});
+</script>"#;
+
 fn page(title: &str, active: &str, body: &str) -> String {
     let nav = |href: &str, label: &str, key: &str| {
         if active == key {
@@ -521,8 +543,9 @@ fn page(title: &str, active: &str, body: &str) -> String {
          <style>\n{style}\n</style></head>\n<body>\n\
          <header><div class=\"brand\"><img src=\"/icon-192.png\" alt=\"\"><span>replay-console</span></div>\
          <nav>{datasets}{runs}{new}</nav></header>\n<main>{body}</main>\n\
-         <footer>replay-feed · ryzen</footer>\n</body></html>",
+         <footer>replay-feed · ryzen</footer>\n{clock_js}\n</body></html>",
         title = esc(title),
+        clock_js = CLOCK_JS,
         style = CSS,
         datasets = nav("/datasets", "Datasets", "datasets"),
         runs = nav("/runs", "Runs", "runs"),
@@ -1487,7 +1510,7 @@ fn page_runs(app: &Arc<App>, query: &BTreeMap<String, String>) -> Response {
         };
         let transport = fmt_opt_us(r.transport_p50_ns);
         let when = if r.started_unix_ms > 0 {
-            fmt_ms(r.started_unix_ms)
+            time_tag(r.started_unix_ms)
         } else {
             "—".to_string()
         };
@@ -1517,7 +1540,7 @@ fn page_runs(app: &Arc<App>, query: &BTreeMap<String, String>) -> Response {
             .map(|s| format!(" <span class=\"muted\">{}</span>", esc(s)))
             .unwrap_or_default();
         rows.push_str(&format!(
-            "<tr><td data-label=\"When (UTC)\" class=\"mono\">{when}</td>\
+            "<tr><td data-label=\"When\" class=\"mono\">{when}</td>\
              <td data-label=\"Run\" class=\"mono\"><a href=\"/runs/{id}\">{id}</a></td>\
              <td data-label=\"File\" class=\"mono\">{file_cell}</td><td data-label=\"Speed\">{speed}</td>\
              <td data-label=\"Records\">{records}</td>\
@@ -1554,7 +1577,7 @@ fn page_runs(app: &Arc<App>, query: &BTreeMap<String, String>) -> Response {
         .unwrap_or_default();
     let body = format!(
         "<h1>Runs {filter_note}</h1><p class=\"muted\">{} run(s) under <span class=\"mono\">{}</span>.</p>\
-         <div class=\"wrap\"><table class=\"responsive\"><thead><tr><th>When (UTC)</th><th>Run</th><th>File</th><th>Speed</th><th>Records</th>\
+         <div class=\"wrap\"><table class=\"responsive\"><thead><tr><th>When (local)</th><th>Run</th><th>File</th><th>Speed</th><th>Records</th>\
          <th>Status</th><th>Drift</th><th>Lag p99</th><th>Transport p50</th><th>Duration</th></tr></thead>\
          <tbody>{rows}</tbody></table></div>",
         all.len(),
@@ -1928,11 +1951,11 @@ fn page_run_detail(app: &Arc<App>, run_id: &str) -> Response {
         params
             .get("started_unix_ms")
             .and_then(Value::as_u64)
-            .map(fmt_ms)
+            .map(time_tag)
             .unwrap_or_else(|| "—".to_string()),
         doc.get("ended_unix_ms")
             .and_then(Value::as_u64)
-            .map(fmt_ms)
+            .map(time_tag)
             .unwrap_or_else(|| "—".to_string()),
         esc(&kv(&doc, "/error").replace("—", &kv(&doc, "/reason"))),
     );
