@@ -1514,13 +1514,17 @@ fn page_runs(app: &Arc<App>, query: &BTreeMap<String, String>) -> Response {
         } else {
             "—".to_string()
         };
-        let drift = match (r.drift_ns, r.drift_fail) {
-            (Some(d), Some(fail)) => format!(
-                "{:.3} ms{}",
-                d as f64 / 1_000_000.0,
-                if fail { " ⚠" } else { "" }
-            ),
-            _ => "—".to_string(),
+        let drift = if r.unpaced {
+            "n/a (unpaced)".to_string()
+        } else {
+            match (r.drift_ns, r.drift_fail) {
+                (Some(d), Some(fail)) => format!(
+                    "{:.3} ms{}",
+                    d as f64 / 1_000_000.0,
+                    if fail { " ⚠" } else { "" }
+                ),
+                _ => "—".to_string(),
+            }
         };
         let duration = match (r.started_unix_ms, r.ended_unix_ms) {
             (s, Some(e)) if e >= s => {
