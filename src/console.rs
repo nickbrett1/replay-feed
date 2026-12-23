@@ -9,8 +9,7 @@
 //! No new dependencies: HTTP server and Docker API client are small std-only
 //! implementations, so the replay binary's dependency surface stays unchanged.
 
-use std::collections::BTreeMap;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -21,13 +20,15 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use dbn::decode::{DbnMetadata, DecodeRecord, DynDecoder};
 use dbn::{MboMsg, VersionUpgradePolicy};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::analyze::{
     compute_result, read_existing_analysis, validate_inputs, DEFAULT_MAX_INPUT_BYTES,
 };
 use crate::artifacts::{
-    append_metrics_line, read_run_json, CONSUMER_JSONL, METRICS_JSONL, PRODUCER_JSONL, RUN_JSON,
+    append_metrics_line, read_run_json, write_json_atomic, CONSUMER_JSONL, METRICS_JSONL,
+    PRODUCER_JSONL, RUN_JSON,
 };
 
 const USAGE: &str = "\
@@ -111,7 +112,19 @@ struct DatasetInfo {
     symbols: Vec<String>,
     start_ns: u64,
     end_ns: Option<u64>,
+    data_start_ns: Option<u64>,
+    data_end_ns: Option<u64>,
     records: Option<u64>,
+}
+
+const RANGE_CACHE_FILE: &str = ".dataset-ranges.json";
+
+#[derive(Clone, Serialize, Deserialize)]
+struct RangeCacheEntry {
+    size: u64,
+    mtime: u64,
+    start_ns: u64,
+    end_ns: u64,
 }
 
 struct App {
@@ -123,6 +136,10 @@ struct App {
     /// Runs whose background analysis already failed, so page refreshes do
     /// not respawn it in a tight loop.
     analysis_failed: Mutex<HashMap<String, String>>,
+    /// Actual first/last ts_recv per dataset file, persisted across restarts.
+    range_cache: Mutex<HashMap<String, RangeCacheEntry>>,
+    /// Dataset files whose range scan is currently running.
+    range_scanning: Mutex<HashSet<String>>,
 }
 
 pub fn run(argv: &[String]) -> i32 {
@@ -140,12 +157,15 @@ pub fn run(argv: &[String]) -> i32 {
         );
         return 1;
     }
+    let range_cache = load_range_cache(&cfg.runs_dir);
     let app = Arc::new(App {
         cfg,
         live: Mutex::new(None),
         datasets_cache: Mutex::new(HashMap::new()),
         analysis_slot: Mutex::new(None),
         analysis_failed: Mutex::new(HashMap::new()),
+        range_cache: Mutex::new(range_cache),
+        range_scanning: Mutex::new(HashSet::new()),
     });
     let listener = match TcpListener::bind(&app.cfg.bind) {
         Ok(l) => l,
@@ -654,28 +674,134 @@ fn walk_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-fn dataset_info(app: &Arc<App>, path: &Path, rel: &str) -> DatasetInfo {
-    let meta = fs::metadata(path);
+fn dataset_file_meta(path: &Path) -> (u64, u64) {
+    let meta = fs::metadata(path).ok();
     let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
     let mtime = meta
         .as_ref()
-        .ok()
         .and_then(|m| m.modified().ok())
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    if let Ok(cache) = app.datasets_cache.lock() {
-        if let Some((s, m, info)) = cache.get(rel) {
-            if *s == size && *m == mtime {
-                return info.clone();
-            }
+    (size, mtime)
+}
+
+fn load_range_cache(runs_dir: &Path) -> HashMap<String, RangeCacheEntry> {
+    fs::read_to_string(runs_dir.join(RANGE_CACHE_FILE))
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default()
+}
+
+fn save_range_cache(runs_dir: &Path, cache: &HashMap<String, RangeCacheEntry>) {
+    let value = serde_json::to_value(cache).unwrap_or_else(|_| json!({}));
+    if let Err(e) = write_json_atomic(runs_dir, RANGE_CACHE_FILE, &value) {
+        eprintln!("saving range cache: {e}");
+    }
+}
+
+fn cached_dataset_range(app: &Arc<App>, rel: &str, size: u64, mtime: u64) -> Option<(u64, u64)> {
+    let cache = app.range_cache.lock().ok()?;
+    let entry = cache.get(rel)?;
+    if entry.size == size && entry.mtime == mtime {
+        Some((entry.start_ns, entry.end_ns))
+    } else {
+        None
+    }
+}
+
+fn dataset_info(app: &Arc<App>, path: &Path, rel: &str) -> DatasetInfo {
+    let (size, mtime) = dataset_file_meta(path);
+    let mut info = if let Ok(cache) = app.datasets_cache.lock() {
+        cache
+            .get(rel)
+            .filter(|(s, m, _)| *s == size && *m == mtime)
+            .map(|(_, _, info)| info.clone())
+    } else {
+        None
+    }
+    .unwrap_or_else(|| {
+        let info = inspect_dataset(path, rel, size);
+        if let Ok(mut cache) = app.datasets_cache.lock() {
+            cache.insert(rel.to_string(), (size, mtime, info.clone()));
+        }
+        info
+    });
+    if info.data_start_ns.is_none() {
+        if let Some((start, end)) = cached_dataset_range(app, rel, size, mtime) {
+            info.data_start_ns = Some(start);
+            info.data_end_ns = Some(end);
         }
     }
-    let info = inspect_dataset(path, rel, size);
-    if let Ok(mut cache) = app.datasets_cache.lock() {
-        cache.insert(rel.to_string(), (size, mtime, info.clone()));
-    }
     info
+}
+
+fn scan_ts_recv_range(path: &Path) -> Result<(u64, u64), String> {
+    let mut walker = crate::walker::Walker::open(path)?;
+    let mut first: Option<u64> = None;
+    let mut last: Option<u64> = None;
+    while let Some(rec) = walker.next_record()? {
+        if first.is_none() {
+            first = Some(rec.ts_recv_ns);
+        }
+        last = Some(rec.ts_recv_ns);
+    }
+    match (first, last) {
+        (Some(s), Some(e)) => Ok((s, e)),
+        _ => Err("file has no records".to_string()),
+    }
+}
+
+/// Scan a large file's actual ts_recv span in the background (the DBN header
+/// only records the original query range, which can be much wider than the
+/// records actually present). Deferred while a replay run is live so the
+/// scan cannot disturb run timing.
+fn spawn_range_scan(app: &Arc<App>, path: &Path, rel: &str, size: u64, mtime: u64) {
+    if app.live.lock().map(|g| g.is_some()).unwrap_or(false) {
+        return;
+    }
+    {
+        let Ok(mut scanning) = app.range_scanning.lock() else {
+            return;
+        };
+        if !scanning.insert(rel.to_string()) {
+            return;
+        }
+    }
+    let app_bg = Arc::clone(app);
+    let path_bg = path.to_path_buf();
+    let rel_bg = rel.to_string();
+    std::thread::spawn(move || {
+        eprintln!("scanning actual ts_recv span for {rel_bg}…");
+        match scan_ts_recv_range(&path_bg) {
+            Ok((start_ns, end_ns)) => {
+                eprintln!(
+                    "range scan {rel_bg}: {} → {}",
+                    fmt_utc_ns(start_ns),
+                    fmt_utc_ns(end_ns)
+                );
+                if let Ok(mut cache) = app_bg.range_cache.lock() {
+                    cache.insert(
+                        rel_bg.clone(),
+                        RangeCacheEntry {
+                            size,
+                            mtime,
+                            start_ns,
+                            end_ns,
+                        },
+                    );
+                    save_range_cache(&app_bg.cfg.runs_dir, &cache);
+                }
+                if let Ok(mut dc) = app_bg.datasets_cache.lock() {
+                    dc.remove(&rel_bg);
+                }
+            }
+            Err(e) => eprintln!("range scan {rel_bg} failed: {e}"),
+        }
+        if let Ok(mut scanning) = app_bg.range_scanning.lock() {
+            scanning.remove(&rel_bg);
+        }
+    });
 }
 
 fn inspect_dataset(path: &Path, rel: &str, size: u64) -> DatasetInfo {
@@ -698,6 +824,8 @@ fn inspect_dataset(path: &Path, rel: &str, size: u64) -> DatasetInfo {
         symbols: Vec::new(),
         start_ns: 0,
         end_ns: None,
+        data_start_ns: None,
+        data_end_ns: None,
         records: None,
     };
     let open = File::open(path).and_then(|f| {
@@ -743,9 +871,17 @@ fn inspect_dataset(path: &Path, rel: &str, size: u64) -> DatasetInfo {
     // decoded on page load. Metadata gives the span for large files.
     if size <= 64 * 1024 * 1024 {
         let mut count: u64 = 0;
+        let mut first_recv: Option<u64> = None;
+        let mut last_recv: Option<u64> = None;
         loop {
             match decoder.decode_record::<MboMsg>() {
-                Ok(Some(_)) => count += 1,
+                Ok(Some(rec)) => {
+                    count += 1;
+                    if first_recv.is_none() {
+                        first_recv = Some(rec.ts_recv);
+                    }
+                    last_recv = Some(rec.ts_recv);
+                }
                 Ok(None) => break,
                 Err(e) => {
                     info.error = Some(format!("decode error after {count} records: {e}"));
@@ -754,6 +890,8 @@ fn inspect_dataset(path: &Path, rel: &str, size: u64) -> DatasetInfo {
             }
         }
         info.records = Some(count);
+        info.data_start_ns = first_recv;
+        info.data_end_ns = last_recv;
     }
     info.valid = true;
     info
@@ -936,12 +1074,16 @@ fn page_new(app: &Arc<App>, query: &BTreeMap<String, String>) -> Response {
     let mut options = String::new();
     for d in &valid {
         let sel = if d.rel == selected { " selected" } else { "" };
+        let (start_attr, end_attr) = match (d.data_start_ns, d.data_end_ns) {
+            (Some(s), Some(e)) => ((s / 1_000_000).to_string(), (e / 1_000_000).to_string()),
+            _ => (String::new(), String::new()),
+        };
         options.push_str(&format!(
-            "<option value=\"{}\"{} data-start-ns=\"{}\" data-end-ns=\"{}\">{} — {} ({} records, {})</option>",
+            "<option value=\"{}\"{} data-start-ms=\"{}\" data-end-ms=\"{}\">{} — {} ({} records, {})</option>",
             esc(&d.rel),
             sel,
-            d.start_ns,
-            d.end_ns.unwrap_or(0),
+            start_attr,
+            end_attr,
             esc(&d.rel),
             esc(&d.dataset),
             d.records
@@ -954,13 +1096,28 @@ fn page_new(app: &Arc<App>, query: &BTreeMap<String, String>) -> Response {
         .iter()
         .find(|d| d.rel == selected)
         .or_else(|| valid.first());
+    if let Some(d) = selected_info {
+        if d.data_start_ns.is_none() {
+            let p = app.cfg.datasets_root.join(&d.rel);
+            let (size, mtime) = dataset_file_meta(&p);
+            spawn_range_scan(app, &p, &d.rel, size, mtime);
+        }
+    }
     let span_hint = match selected_info {
-        Some(d) => format!(
-            "DBN header span (UTC): {} → {}",
-            fmt_utc_ns(d.start_ns),
-            d.end_ns.map(fmt_utc_ns).unwrap_or_else(|| "?".to_string())
-        ),
-        None => "DBN header span: —".to_string(),
+        Some(d) => match (d.data_start_ns, d.data_end_ns) {
+            (Some(s), Some(e)) => format!(
+                "Data span (UTC): {} → {}",
+                fmt_utc_ns(s),
+                fmt_utc_ns(e)
+            ),
+            _ => format!(
+                "Determining the actual data span in the background — reload in a few seconds to set time bounds. \
+                 (DBN header span: {} → {})",
+                fmt_utc_ns(d.start_ns),
+                d.end_ns.map(fmt_utc_ns).unwrap_or_else(|| "?".to_string())
+            ),
+        },
+        None => "Data span: —".to_string(),
     };
     let live = app.live.lock().ok().and_then(|g| g.clone());
     let notice = match live {
@@ -1010,11 +1167,18 @@ const NEW_RUN_JS: &str = r#"<script>
 (function () {
   var file = document.getElementById('file');
   var hint = document.getElementById('range-hint');
+  var inputs = [document.getElementById('start_time_local'), document.getElementById('end_time_local')];
+  function pad(n) { return String(n).padStart(2, '0'); }
   function local(ms) {
     return new Date(ms).toLocaleString(undefined, {
       year: 'numeric', month: '2-digit', day: '2-digit',
       hour: '2-digit', minute: '2-digit', second: '2-digit'
     });
+  }
+  function localInput(ms) {
+    var d = new Date(ms);
+    return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + 'T' +
+      pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds());
   }
   function utc(ms) {
     return new Date(ms).toISOString().replace('.000Z', 'Z');
@@ -1023,11 +1187,25 @@ const NEW_RUN_JS: &str = r#"<script>
     if (!file || !hint) return;
     var opt = file.options[file.selectedIndex];
     if (!opt) return;
-    var s = Number(opt.getAttribute('data-start-ns')) / 1e6;
-    var e = Number(opt.getAttribute('data-end-ns')) / 1e6;
-    if (!s) return;
-    hint.textContent = 'DBN header span: ' + local(s) + ' \u2192 ' + (e ? local(e) : '?') +
-      ' (local; UTC ' + utc(s) + ' \u2192 ' + (e ? utc(e) : '?') + ')';
+    var rawS = opt.getAttribute('data-start-ms');
+    var rawE = opt.getAttribute('data-end-ms');
+    var s = Number(rawS), e = Number(rawE);
+    var known = rawS !== '' && rawE !== '' && s > 0 && e >= s;
+    if (!known) {
+      hint.textContent = 'Determining the actual data span in the background \u2014 reload in a few seconds to set time bounds.';
+      inputs.forEach(function (el) {
+        if (el) { el.disabled = true; el.value = ''; el.removeAttribute('min'); el.removeAttribute('max'); }
+      });
+      return;
+    }
+    var minMs = Math.floor(s / 1000) * 1000;
+    var maxMs = Math.ceil(e / 1000) * 1000;
+    var minV = localInput(minMs), maxV = localInput(maxMs);
+    inputs.forEach(function (el) {
+      if (el) { el.disabled = false; el.min = minV; el.max = maxV; }
+    });
+    hint.textContent = 'Data span: ' + local(s) + ' \u2192 ' + local(e) +
+      ' (local; UTC ' + utc(s) + ' \u2192 ' + utc(e) + ')';
   }
   if (file) { file.addEventListener('change', showHint); showHint(); }
   var form = document.querySelector('form');
@@ -1037,7 +1215,7 @@ const NEW_RUN_JS: &str = r#"<script>
         var src = document.getElementById(k + '_time_local');
         var dst = document.getElementById(k + '_time');
         if (!src || !dst) return;
-        if (src.value) {
+        if (!src.disabled && src.value) {
           var d = new Date(src.value);
           dst.value = isNaN(d.getTime()) ? '' : d.toISOString().replace('.000Z', 'Z');
         } else {
@@ -1145,21 +1323,53 @@ fn start_run(app: &Arc<App>, form: &BTreeMap<String, String>) -> Result<String, 
     if timestamp != "ts_event" && timestamp != "ts_recv" {
         return Err("timestamp must be ts_event or ts_recv".to_string());
     }
-    let parse_opt_time = |key: &str| -> Result<Option<String>, String> {
+    let parse_opt_time = |key: &str| -> Result<Option<(String, u64)>, String> {
         match form.get(key).map(|s| s.trim()).filter(|s| !s.is_empty()) {
             None => Ok(None),
             Some(s) => crate::timeparse::parse_utc_ns(s)
-                .map(|_| Some(s.to_string()))
+                .map(|ns| Some((s.to_string(), ns)))
                 .map_err(|e| format!("{key}: {e}")),
         }
     };
     let start_time = parse_opt_time("start_time")?;
     let end_time = parse_opt_time("end_time")?;
-    if let (Some(s), Some(e)) = (&start_time, &end_time) {
-        let sn = crate::timeparse::parse_utc_ns(s).map_err(|e| format!("start_time: {e}"))?;
-        let en = crate::timeparse::parse_utc_ns(e).map_err(|e| format!("end_time: {e}"))?;
-        if sn > en {
+    if let (Some((_, sn)), Some((_, en))) = (&start_time, &end_time) {
+        if *sn > *en {
             return Err("start_time must be <= end_time".to_string());
+        }
+    }
+    // Constrain any requested time window to the file's actual measured
+    // ts_recv data range (the DBN header span is only the query window and can
+    // be much wider than the records that are really present).
+    if start_time.is_some() || end_time.is_some() {
+        let info = dataset_info(app, &abs, &rel);
+        let (Some(data_start), Some(data_end)) = (info.data_start_ns, info.data_end_ns) else {
+            let (size, mtime) = dataset_file_meta(&abs);
+            spawn_range_scan(app, &abs, &rel, size, mtime);
+            return Err(
+                "the file's actual data range is still being determined — reload the form in a few seconds"
+                    .to_string(),
+            );
+        };
+        let floor_start = floor_second(data_start);
+        let ceil_end = ceil_second(data_end);
+        if let Some((_, sn)) = &start_time {
+            if *sn < floor_start || *sn > data_end {
+                return Err(format!(
+                    "start_time must be within the file's data range ({} → {})",
+                    fmt_utc_ns(floor_start),
+                    fmt_utc_ns(ceil_end)
+                ));
+            }
+        }
+        if let Some((_, en)) = &end_time {
+            if *en < data_start || *en > ceil_end {
+                return Err(format!(
+                    "end_time must be within the file's data range ({} → {})",
+                    fmt_utc_ns(floor_start),
+                    fmt_utc_ns(ceil_end)
+                ));
+            }
         }
     }
 
@@ -1224,11 +1434,11 @@ fn start_run(app: &Arc<App>, form: &BTreeMap<String, String>) -> Result<String, 
             "--consumer-cpuset".to_string(),
             "9".to_string(),
         ];
-        if let Some(t) = &start_time {
+        if let Some((t, _)) = &start_time {
             producer_cmd.push("--start-time".to_string());
             producer_cmd.push(t.clone());
         }
-        if let Some(t) = &end_time {
+        if let Some((t, _)) = &end_time {
             producer_cmd.push("--end-time".to_string());
             producer_cmd.push(t.clone());
         }
@@ -1366,8 +1576,8 @@ fn start_run(app: &Arc<App>, form: &BTreeMap<String, String>) -> Result<String, 
                 "file": format!("/datasets/{rel}"),
                 "speed": speed_arg,
                 "ts_field": timestamp,
-                "start_time": start_time,
-                "end_time": end_time,
+                "start_time": start_time.as_ref().map(|(s, _)| s.clone()),
+                "end_time": end_time.as_ref().map(|(s, _)| s.clone()),
                 "started_unix_ms": now_ms(),
             }
         });
@@ -1395,6 +1605,7 @@ struct RunRow {
     drift_fail: Option<bool>,
     lag_p99_ns: Option<i64>,
     transport_p50_ns: Option<i64>,
+    realtime_multiple: Option<f64>,
     unpaced: bool,
     error: Option<String>,
     reason: Option<String>,
@@ -1451,6 +1662,11 @@ fn read_run_row(run_dir: &Path, id: &str) -> Option<RunRow> {
         .as_ref()
         .and_then(|a| a.pointer("/transport_cost_ns/p50_ns"))
         .and_then(Value::as_i64);
+    let realtime_multiple = summary
+        .as_ref()
+        .and_then(|s| s.get("realtime_multiple"))
+        .and_then(Value::as_f64)
+        .filter(|m| *m > 0.0);
     let unpaced = summary
         .as_ref()
         .and_then(|s| s.get("pacing_mode"))
@@ -1495,6 +1711,7 @@ fn read_run_row(run_dir: &Path, id: &str) -> Option<RunRow> {
         drift_fail,
         lag_p99_ns,
         transport_p50_ns,
+        realtime_multiple,
         unpaced,
         error: doc
             .get("error")
@@ -1550,6 +1767,44 @@ fn fmt_opt_us(v: Option<i64>) -> String {
     }
 }
 
+fn floor_second(ns: u64) -> u64 {
+    ns - (ns % 1_000_000_000)
+}
+
+fn ceil_second(ns: u64) -> u64 {
+    let rem = ns % 1_000_000_000;
+    if rem == 0 {
+        ns
+    } else {
+        ns - rem + 1_000_000_000
+    }
+}
+
+fn fmt_realtime_multiple(m: f64) -> String {
+    if m >= 100.0 {
+        format!("{:.0}×", m)
+    } else if m >= 10.0 {
+        format!("{:.1}×", m)
+    } else {
+        format!("{:.2}×", m)
+    }
+}
+
+fn fmt_span_ns(ns: u64) -> String {
+    let secs = ns as f64 / 1_000_000_000.0;
+    if secs >= 3600.0 {
+        format!("{:.2} h", secs / 3600.0)
+    } else if secs >= 60.0 {
+        format!("{:.1} min", secs / 60.0)
+    } else if secs >= 1.0 {
+        format!("{:.2} s", secs)
+    } else if secs >= 0.001 {
+        format!("{:.1} ms", secs * 1000.0)
+    } else {
+        format!("{:.0} µs", secs * 1_000_000.0)
+    }
+}
+
 fn page_runs(app: &Arc<App>, query: &BTreeMap<String, String>) -> Response {
     let filter = query.get("file").map(|s| s.trim().to_string());
     let all = list_runs(app);
@@ -1582,6 +1837,14 @@ fn page_runs(app: &Arc<App>, query: &BTreeMap<String, String>) -> Response {
             r.lag_p99_ns.map(fmt_us).unwrap_or_else(|| "—".to_string())
         };
         let transport = fmt_opt_us(r.transport_p50_ns);
+        let speed = if r.unpaced {
+            match r.realtime_multiple {
+                Some(m) => format!("unpaced ({} realtime)", fmt_realtime_multiple(m)),
+                None => "inf".to_string(),
+            }
+        } else {
+            r.speed.clone()
+        };
         let when = if r.started_unix_ms > 0 {
             time_tag(r.started_unix_ms)
         } else {
@@ -1628,7 +1891,7 @@ fn page_runs(app: &Arc<App>, query: &BTreeMap<String, String>) -> Response {
             when = when,
             id = esc(&r.id),
             file_cell = file_cell,
-            speed = esc(&r.speed),
+            speed = esc(&speed),
             records = r
                 .records
                 .map(|n| n.to_string())
@@ -1908,6 +2171,18 @@ fn page_run_detail(app: &Arc<App>, run_id: &str) -> Response {
             ),
             format!("{} records", sum["records"].as_u64().unwrap_or(0)),
         ));
+        let multiple = sum["realtime_multiple"].as_f64().unwrap_or(0.0);
+        if multiple > 0.0 {
+            cards.push_str(&card(
+                "Realtime multiple",
+                format!("{} realtime", fmt_realtime_multiple(multiple)),
+                format!(
+                    "data span {} over wall {}",
+                    fmt_span_ns(sum["data_span_ns"].as_u64().unwrap_or(0)),
+                    fmt_span_ns(sum["elapsed_ns"].as_u64().unwrap_or(0))
+                ),
+            ));
+        }
     }
     if let Some(a) = &analysis {
         let sampled_note = if a["trace_sampled"].as_bool().unwrap_or(false) {
@@ -2375,6 +2650,14 @@ mod tests {
         assert!(!is_safe_run_id("../etc"));
         assert!(is_artifact_name("producer.jsonl"));
         assert!(!is_artifact_name("../../etc/passwd"));
+    }
+
+    #[test]
+    fn second_rounding_for_range_bounds() {
+        assert_eq!(floor_second(1_500_000_000), 1_000_000_000);
+        assert_eq!(floor_second(2_000_000_000), 2_000_000_000);
+        assert_eq!(ceil_second(1_500_000_000), 2_000_000_000);
+        assert_eq!(ceil_second(2_000_000_000), 2_000_000_000);
     }
 
     #[test]
