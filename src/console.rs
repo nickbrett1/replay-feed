@@ -590,7 +590,7 @@ tr:hover td{background:#0f2943}
 .notice.error{background:#5c1a20;color:#ffd7da}
 form label{display:block;margin:12px 0 4px;color:#9fc4e0;font-weight:600}
 input,select,button{font:inherit}
-input[type=text],input[type=number],select{width:100%;max-width:460px;padding:9px 11px;border-radius:8px;border:1px solid #2a537d;background:#0b2035;color:#e8f1fb;min-height:44px}
+input[type=text],input[type=number],input[type=datetime-local],select{width:100%;max-width:460px;padding:9px 11px;border-radius:8px;border:1px solid #2a537d;background:#0b2035;color:#e8f1fb;min-height:44px}
 button,.btn{display:inline-block;margin-top:16px;padding:9px 16px;border-radius:8px;border:none;background:#1e88c9;color:#fff;font-weight:700;cursor:pointer;text-decoration:none;min-height:44px;line-height:1.4}
 button:hover,.btn:hover{background:#2a9adf}
 td .btn{margin-top:0;padding:5px 10px}
@@ -611,7 +611,7 @@ footer{text-align:center;color:#587a96;font-size:.78rem;padding:24px}
   .card{padding:11px}
   .card .v{font-size:1.1rem}
   form label{margin-top:16px}
-  input[type=text],input[type=number],select{max-width:none;font-size:16px}
+  input[type=text],input[type=number],input[type=datetime-local],select{max-width:none;font-size:16px}
   button{width:100%;margin-top:20px;padding:13px 16px;font-size:1.05rem}
   .wrap{overflow-x:visible}
   table.responsive{border:none;background:transparent}
@@ -932,13 +932,16 @@ fn human_size(n: u64) -> String {
 fn page_new(app: &Arc<App>, query: &BTreeMap<String, String>) -> Response {
     let selected = query.get("file").cloned().unwrap_or_default();
     let datasets = list_datasets(app);
+    let valid: Vec<&DatasetInfo> = datasets.iter().filter(|d| d.valid).collect();
     let mut options = String::new();
-    for d in datasets.iter().filter(|d| d.valid) {
+    for d in &valid {
         let sel = if d.rel == selected { " selected" } else { "" };
         options.push_str(&format!(
-            "<option value=\"{}\"{}>{} — {} ({} records, {})</option>",
+            "<option value=\"{}\"{} data-start-ns=\"{}\" data-end-ns=\"{}\">{} — {} ({} records, {})</option>",
             esc(&d.rel),
             sel,
+            d.start_ns,
+            d.end_ns.unwrap_or(0),
             esc(&d.rel),
             esc(&d.dataset),
             d.records
@@ -947,6 +950,18 @@ fn page_new(app: &Arc<App>, query: &BTreeMap<String, String>) -> Response {
             human_size(d.size)
         ));
     }
+    let selected_info = valid
+        .iter()
+        .find(|d| d.rel == selected)
+        .or_else(|| valid.first());
+    let span_hint = match selected_info {
+        Some(d) => format!(
+            "DBN header span (UTC): {} → {}",
+            fmt_utc_ns(d.start_ns),
+            d.end_ns.map(fmt_utc_ns).unwrap_or_else(|| "?".to_string())
+        ),
+        None => "DBN header span: —".to_string(),
+    };
     let live = app.live.lock().ok().and_then(|g| g.clone());
     let notice = match live {
         Some(id) => format!(
@@ -970,17 +985,69 @@ fn page_new(app: &Arc<App>, query: &BTreeMap<String, String>) -> Response {
          </select>\
          <label for=\"timestamp\">Pacing timestamp</label>\
          <select id=\"timestamp\" name=\"timestamp\"><option value=\"ts_recv\">ts_recv (default)</option><option value=\"ts_event\">ts_event</option></select>\
-         <label for=\"start_seq\">Start seq (optional)</label>\
-         <input type=\"number\" id=\"start_seq\" name=\"start_seq\" min=\"0\" placeholder=\"0\">\
-         <label for=\"max_records\">Max records (optional)</label>\
-         <input type=\"number\" id=\"max_records\" name=\"max_records\" min=\"1\" placeholder=\"all\">\
+         <label for=\"start_time_local\">Start time (optional, your local time)</label>\
+         <input type=\"datetime-local\" id=\"start_time_local\" step=\"1\">\
+         <input type=\"hidden\" id=\"start_time\" name=\"start_time\">\
+         <label for=\"end_time_local\">End time (optional, inclusive, your local time)</label>\
+         <input type=\"datetime-local\" id=\"end_time_local\" step=\"1\">\
+         <input type=\"hidden\" id=\"end_time\" name=\"end_time\">\
+         <p class=\"muted\" id=\"range-hint\">{span_hint}</p>\
+         <p class=\"muted\">The time window filters on ts_recv (the archive's sort order); \
+         leave either bound blank to run from the start or through the end of the file. \
+         Your browser converts the picked local times to UTC on submit (enable JavaScript \
+         for the time pickers).</p>\
          <p class=\"muted\">Fixed flags: producer on cpu 5, consumer on cpu 9, aeron:ipc stream 1001, \
          --ipc host, --shm-size 2g, --cap-add SYS_NICE, --ulimit rtprio=80, --timer-slack-ns 1000.</p>\
          <button type=\"submit\">Start replay</button>\
-         </form>"
+         </form>{new_run_js}",
+        span_hint = esc(&span_hint),
+        new_run_js = NEW_RUN_JS,
     );
     Response::html(200, page("New run", "new", &body))
 }
+
+const NEW_RUN_JS: &str = r#"<script>
+(function () {
+  var file = document.getElementById('file');
+  var hint = document.getElementById('range-hint');
+  function local(ms) {
+    return new Date(ms).toLocaleString(undefined, {
+      year: 'numeric', month: '2-digit', day: '2-digit',
+      hour: '2-digit', minute: '2-digit', second: '2-digit'
+    });
+  }
+  function utc(ms) {
+    return new Date(ms).toISOString().replace('.000Z', 'Z');
+  }
+  function showHint() {
+    if (!file || !hint) return;
+    var opt = file.options[file.selectedIndex];
+    if (!opt) return;
+    var s = Number(opt.getAttribute('data-start-ns')) / 1e6;
+    var e = Number(opt.getAttribute('data-end-ns')) / 1e6;
+    if (!s) return;
+    hint.textContent = 'DBN header span: ' + local(s) + ' \u2192 ' + (e ? local(e) : '?') +
+      ' (local; UTC ' + utc(s) + ' \u2192 ' + (e ? utc(e) : '?') + ')';
+  }
+  if (file) { file.addEventListener('change', showHint); showHint(); }
+  var form = document.querySelector('form');
+  if (form) {
+    form.addEventListener('submit', function () {
+      ['start', 'end'].forEach(function (k) {
+        var src = document.getElementById(k + '_time_local');
+        var dst = document.getElementById(k + '_time');
+        if (!src || !dst) return;
+        if (src.value) {
+          var d = new Date(src.value);
+          dst.value = isNaN(d.getTime()) ? '' : d.toISOString().replace('.000Z', 'Z');
+        } else {
+          dst.value = '';
+        }
+      });
+    });
+  }
+})();
+</script>"#;
 
 fn is_safe_run_id(s: &str) -> bool {
     !s.is_empty()
@@ -1078,17 +1145,23 @@ fn start_run(app: &Arc<App>, form: &BTreeMap<String, String>) -> Result<String, 
     if timestamp != "ts_event" && timestamp != "ts_recv" {
         return Err("timestamp must be ts_event or ts_recv".to_string());
     }
-    let parse_opt_u64 = |key: &str| -> Result<Option<u64>, String> {
+    let parse_opt_time = |key: &str| -> Result<Option<String>, String> {
         match form.get(key).map(|s| s.trim()).filter(|s| !s.is_empty()) {
             None => Ok(None),
-            Some(s) => s
-                .parse::<u64>()
-                .map(Some)
-                .map_err(|_| format!("{key} must be a non-negative integer")),
+            Some(s) => crate::timeparse::parse_utc_ns(s)
+                .map(|_| Some(s.to_string()))
+                .map_err(|e| format!("{key}: {e}")),
         }
     };
-    let start_seq = parse_opt_u64("start_seq")?.unwrap_or(0);
-    let max_records = parse_opt_u64("max_records")?;
+    let start_time = parse_opt_time("start_time")?;
+    let end_time = parse_opt_time("end_time")?;
+    if let (Some(s), Some(e)) = (&start_time, &end_time) {
+        let sn = crate::timeparse::parse_utc_ns(s).map_err(|e| format!("start_time: {e}"))?;
+        let en = crate::timeparse::parse_utc_ns(e).map_err(|e| format!("end_time: {e}"))?;
+        if sn > en {
+            return Err("start_time must be <= end_time".to_string());
+        }
+    }
 
     // One run at a time: in-memory live lock plus any run.json still running.
     let mut live_guard = app.live.lock().map_err(|_| "lock poisoned")?;
@@ -1151,13 +1224,13 @@ fn start_run(app: &Arc<App>, form: &BTreeMap<String, String>) -> Result<String, 
             "--consumer-cpuset".to_string(),
             "9".to_string(),
         ];
-        if start_seq > 0 {
-            producer_cmd.push("--start-seq".to_string());
-            producer_cmd.push(start_seq.to_string());
+        if let Some(t) = &start_time {
+            producer_cmd.push("--start-time".to_string());
+            producer_cmd.push(t.clone());
         }
-        if let Some(m) = max_records {
-            producer_cmd.push("--max-records".to_string());
-            producer_cmd.push(m.to_string());
+        if let Some(t) = &end_time {
+            producer_cmd.push("--end-time".to_string());
+            producer_cmd.push(t.clone());
         }
         let consumer_cmd = vec![
             "consumer".to_string(),
@@ -1293,8 +1366,8 @@ fn start_run(app: &Arc<App>, form: &BTreeMap<String, String>) -> Result<String, 
                 "file": format!("/datasets/{rel}"),
                 "speed": speed_arg,
                 "ts_field": timestamp,
-                "start_seq": start_seq,
-                "max_records": max_records,
+                "start_time": start_time,
+                "end_time": end_time,
                 "started_unix_ms": now_ms(),
             }
         });

@@ -48,6 +48,9 @@ replay-feed producer --file <path> --run-dir <dir> [options]
   --aeron-dir <dir>             default /dev/shm/aeron-replay-feed
   --timer-slack-ns <ns>         default 1000
   --max-drift-ms <ms>           drift growth that fails the run, default 100
+  --start-time <UTC time>       include records with ts_recv >= this time
+                                (YYYY-MM-DD or YYYY-MM-DDTHH:MM:SS[.frac]Z)
+  --end-time <UTC time>         stop after the last record with ts_recv <= this time
   --start-seq <n>               skip first n file records (default 0)
   --max-records <n>             emit at most n records (default all)
   --trace-records <n>           cap producer.jsonl lines; 0 = unlimited
@@ -112,6 +115,10 @@ struct Args {
     timer_slack_ns: u64,
     max_drift_ms: f64,
     start_seq: u64,
+    start_time: Option<String>,
+    start_time_ns: Option<u64>,
+    end_time: Option<String>,
+    end_time_ns: Option<u64>,
     max_records: Option<u64>,
     trace_records: u64,
     exit_grace_ms: u64,
@@ -136,6 +143,8 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
     let mut timer_slack_ns = 1000u64;
     let mut max_drift_ms = 100.0f64;
     let mut start_seq = 0u64;
+    let mut start_time = None;
+    let mut end_time = None;
     let mut max_records = None;
     let mut trace_records = DEFAULT_TRACE_RECORDS;
     let mut exit_grace_ms = 1500u64;
@@ -178,6 +187,8 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
                     .parse()
                     .map_err(|_| "--max-drift-ms must be a number")?
             }
+            "--start-time" => start_time = Some(val(&mut i)?),
+            "--end-time" => end_time = Some(val(&mut i)?),
             "--start-seq" => {
                 start_seq = val(&mut i)?
                     .parse()
@@ -217,6 +228,22 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         i += 1;
     }
 
+    let start_time_ns = start_time
+        .as_deref()
+        .map(crate::timeparse::parse_utc_ns)
+        .transpose()
+        .map_err(|e| format!("--start-time: {e}"))?;
+    let end_time_ns = end_time
+        .as_deref()
+        .map(crate::timeparse::parse_utc_ns)
+        .transpose()
+        .map_err(|e| format!("--end-time: {e}"))?;
+    if let (Some(s), Some(e)) = (start_time_ns, end_time_ns) {
+        if s > e {
+            return Err("--start-time must be <= --end-time".to_string());
+        }
+    }
+
     Ok(Args {
         file: file.ok_or("--file is required")?,
         run_dir: run_dir.ok_or("--run-dir is required")?,
@@ -228,6 +255,10 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         timer_slack_ns,
         max_drift_ms,
         start_seq,
+        start_time,
+        start_time_ns,
+        end_time,
+        end_time_ns,
         max_records,
         trace_records,
         exit_grace_ms,
@@ -365,6 +396,8 @@ fn run_inner(argv: &[String]) -> Result<i32, String> {
         "timer_slack_ns_effective": effective_slack,
         "max_drift_ms": a.max_drift_ms,
         "start_seq": a.start_seq,
+        "start_time": a.start_time,
+        "end_time": a.end_time,
         "max_records": a.max_records,
         "trace_records": a.trace_records,
         "trace_policy": if a.trace_records == 0 { "unlimited" } else { "first_n" },
@@ -423,18 +456,31 @@ fn execute(a: &Args, running: &Value) -> Result<Outcome, String> {
     let mut walker = Walker::open(&a.file)?;
     let mut pending: Option<crate::walker::WalkRecord> = None;
     let mut skipped = 0u64;
-    while skipped < a.start_seq {
-        if walker.next_record()?.is_none() {
+    while let Some(rec) = walker.next_record()? {
+        let past_start_seq = skipped >= a.start_seq;
+        let after_start_time = a.start_time_ns.is_none_or(|t| rec.ts_recv_ns >= t);
+        if past_start_seq && after_start_time {
+            pending = Some(rec);
             break;
         }
         skipped += 1;
     }
-    if let Some(rec) = walker.next_record()? {
-        pending = Some(rec);
+    let first = pending.clone().ok_or_else(|| {
+        if a.start_time_ns.is_some() {
+            "no records to emit (empty file or --start-time is past the end of the file)"
+                .to_string()
+        } else {
+            "no records to emit (empty file or --start-seq past EOF)".to_string()
+        }
+    })?;
+    if let Some(end) = a.end_time_ns {
+        if first.ts_recv_ns > end {
+            return Err(
+                "no records in the requested time window (--end-time is before the first selected record)"
+                    .to_string(),
+            );
+        }
     }
-    let first = pending
-        .clone()
-        .ok_or_else(|| "no records to emit (empty file or --start-seq past EOF)".to_string())?;
 
     let channel =
         CString::new(a.channel.clone()).map_err(|_| "channel contains NUL".to_string())?;
@@ -516,6 +562,9 @@ fn execute(a: &Args, running: &Value) -> Result<Outcome, String> {
                 None => break,
             },
         };
+        if a.end_time_ns.is_some_and(|t| rec.ts_recv_ns > t) {
+            break;
+        }
         if TERM.load(Ordering::SeqCst) {
             aborted = true;
             break;
@@ -760,6 +809,44 @@ mod tests {
         ])
         .expect("parse");
         assert_eq!(a.timestamp, TimestampField::TsRecv);
+    }
+
+    #[test]
+    fn parses_time_window_and_rejects_inverted_range() {
+        let a = parse_args(&[
+            "--file".to_string(),
+            "/tmp/x.dbn.zst".to_string(),
+            "--run-dir".to_string(),
+            "/tmp/run".to_string(),
+            "--start-time".to_string(),
+            "2024-08-05T13:30:00Z".to_string(),
+            "--end-time".to_string(),
+            "2024-08-05T14:00:00Z".to_string(),
+        ])
+        .expect("parse");
+        assert_eq!(a.start_time.as_deref(), Some("2024-08-05T13:30:00Z"));
+        assert_eq!(a.end_time.as_deref(), Some("2024-08-05T14:00:00Z"));
+        assert!(a.start_time_ns.unwrap() < a.end_time_ns.unwrap());
+        assert!(parse_args(&[
+            "--file".to_string(),
+            "/tmp/x.dbn.zst".to_string(),
+            "--run-dir".to_string(),
+            "/tmp/run".to_string(),
+            "--start-time".to_string(),
+            "2024-08-05T14:00:00Z".to_string(),
+            "--end-time".to_string(),
+            "2024-08-05T13:30:00Z".to_string(),
+        ])
+        .is_err());
+        assert!(parse_args(&[
+            "--file".to_string(),
+            "/tmp/x.dbn.zst".to_string(),
+            "--run-dir".to_string(),
+            "/tmp/run".to_string(),
+            "--start-time".to_string(),
+            "not-a-time".to_string(),
+        ])
+        .is_err());
     }
 
     #[test]

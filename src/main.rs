@@ -15,6 +15,7 @@ mod consumer;
 mod contract;
 mod pacer;
 mod producer;
+mod timeparse;
 mod walker;
 
 use std::fs::{self, File};
