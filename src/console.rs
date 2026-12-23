@@ -220,7 +220,7 @@ impl Response {
             status,
             content_type: "text/html; charset=utf-8".to_string(),
             body: body.into_bytes(),
-            extra: Vec::new(),
+            extra: vec![("Cache-Control".to_string(), "no-store".to_string())],
         }
     }
     fn json(status: u16, v: &Value) -> Self {
@@ -228,7 +228,7 @@ impl Response {
             status,
             content_type: "application/json".to_string(),
             body: serde_json::to_vec(v).unwrap_or_else(|_| b"{}".to_vec()),
-            extra: Vec::new(),
+            extra: vec![("Cache-Control".to_string(), "no-store".to_string())],
         }
     }
     fn redirect(location: &str) -> Self {
@@ -529,16 +529,19 @@ fn time_tag(ms: u64) -> String {
 }
 
 const CLOCK_JS: &str = r#"<script>
-document.querySelectorAll('time[data-unix-ms]').forEach(function (t) {
-  var ms = Number(t.getAttribute('data-unix-ms'));
-  if (!isNaN(ms)) {
-    var d = new Date(ms);
-    t.textContent = d.toLocaleString(undefined, {
-      year: 'numeric', month: '2-digit', day: '2-digit',
-      hour: '2-digit', minute: '2-digit', second: '2-digit'
-    });
-  }
-});
+function replayLocalizeTimes(root) {
+  (root || document).querySelectorAll('time[data-unix-ms]').forEach(function (t) {
+    var ms = Number(t.getAttribute('data-unix-ms'));
+    if (!isNaN(ms)) {
+      var d = new Date(ms);
+      t.textContent = d.toLocaleString(undefined, {
+        year: 'numeric', month: '2-digit', day: '2-digit',
+        hour: '2-digit', minute: '2-digit', second: '2-digit'
+      });
+    }
+  });
+}
+replayLocalizeTimes();
 </script>"#;
 
 fn page(title: &str, active: &str, body: &str) -> String {
@@ -2027,6 +2030,40 @@ fn fmt_span_ns(ns: u64) -> String {
     }
 }
 
+const RUNS_JS: &str = r#"<script>
+(function () {
+  var POLL_MS = 2000;
+  var tbody = document.getElementById('runs-body');
+  var countEl = document.getElementById('runs-count');
+  if (!tbody) return;
+  var busy = false;
+  function poll() {
+    if (busy || document.hidden) return;
+    busy = true;
+    fetch(window.location.href, { cache: 'no-store', headers: { Accept: 'text/html' } })
+      .then(function (r) { if (!r.ok) throw new Error(r.status); return r.text(); })
+      .then(function (html) {
+        var doc = new DOMParser().parseFromString(html, 'text/html');
+        var newBody = doc.getElementById('runs-body');
+        if (newBody && newBody.innerHTML !== tbody.innerHTML) {
+          tbody.innerHTML = newBody.innerHTML;
+          if (window.replayLocalizeTimes) window.replayLocalizeTimes(tbody);
+        }
+        var newCount = doc.getElementById('runs-count');
+        if (newCount && countEl && newCount.textContent !== countEl.textContent) {
+          countEl.textContent = newCount.textContent;
+        }
+      })
+      .catch(function () {})
+      .then(function () { busy = false; });
+  }
+  setInterval(poll, POLL_MS);
+  document.addEventListener('visibilitychange', function () {
+    if (!document.hidden) poll();
+  });
+})();
+</script>"#;
+
 fn page_runs(app: &Arc<App>, query: &BTreeMap<String, String>) -> Response {
     let filter = query.get("file").map(|s| s.trim().to_string());
     let all = list_runs(app);
@@ -2144,12 +2181,13 @@ fn page_runs(app: &Arc<App>, query: &BTreeMap<String, String>) -> Response {
         })
         .unwrap_or_default();
     let body = format!(
-        "<h1>Runs {filter_note}</h1><p class=\"muted\">{} run(s) under <span class=\"mono\">{}</span>.</p>\
+        "<h1>Runs {filter_note}</h1><p class=\"muted\"><span id=\"runs-count\">{} run(s)</span> under <span class=\"mono\">{}</span> · updates automatically.</p>\
          <div class=\"wrap\"><table class=\"responsive\"><thead><tr><th>When (local)</th><th>Run</th><th>File</th><th>Speed</th><th>Records</th>\
          <th>Status</th><th>Drift</th><th>Lag p99</th><th>Transport p50</th><th>Duration</th></tr></thead>\
-         <tbody>{rows}</tbody></table></div>",
+         <tbody id=\"runs-body\">{rows}</tbody></table></div>{runs_js}",
         all.len(),
-        esc(&app.cfg.runs_dir.display().to_string())
+        esc(&app.cfg.runs_dir.display().to_string()),
+        runs_js = RUNS_JS,
     );
     Response::html(200, page("Runs", "runs", &body))
 }
