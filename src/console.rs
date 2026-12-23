@@ -613,6 +613,21 @@ input,select,button{font:inherit}
 input[type=text],input[type=number],input[type=datetime-local],select{width:100%;max-width:460px;padding:9px 11px;border-radius:8px;border:1px solid #2a537d;background:#0b2035;color:#e8f1fb;min-height:44px}
 button,.btn{display:inline-block;margin-top:16px;padding:9px 16px;border-radius:8px;border:none;background:#1e88c9;color:#fff;font-weight:700;cursor:pointer;text-decoration:none;min-height:44px;line-height:1.4}
 button:hover,.btn:hover{background:#2a9adf}
+button.btn-reset{margin-top:0;padding:6px 12px;min-height:36px;background:#12395f;color:#cfe6fa;font-size:.85rem}
+button.btn-reset:hover{background:#1b5d94}
+[hidden]{display:none !important}
+.range-box{max-width:640px;margin:6px 0 4px;padding:12px 14px;border:1px solid #1c3f63;border-radius:10px;background:#0d2238}
+.range-row{display:grid;grid-template-columns:52px 1fr 190px;gap:10px;align-items:center;margin:8px 0}
+.range-name{color:#9fc4e0;font-weight:600;font-size:.9rem}
+.range-row input[type=range]{width:100%;min-height:auto;padding:0;margin:0;accent-color:#4aa3ff;background:transparent;border:none;cursor:pointer}
+.range-row input[type=range]:disabled{opacity:.45;cursor:default}
+.time-part{display:flex;gap:6px;justify-content:flex-end;align-items:center}
+.time-part input[type=time],.time-part select{width:auto;max-width:none;min-height:38px;padding:6px 8px;font-size:.9rem}
+.time-part input[type=time]{width:108px}
+.time-part .day-select{width:auto;max-width:96px}
+.range-foot{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-top:8px;flex-wrap:wrap}
+.range-foot .mono{color:#9fc4e0}
+.range-row input:disabled,.range-row select:disabled{opacity:.55}
 td .btn{margin-top:0;padding:5px 10px}
 dl{display:grid;grid-template-columns:max-content 1fr;gap:6px 18px;margin:0}
 dt{color:#8fb3cf}
@@ -632,6 +647,11 @@ footer{text-align:center;color:#587a96;font-size:.78rem;padding:24px}
   .card .v{font-size:1.1rem}
   form label{margin-top:16px}
   input[type=text],input[type=number],input[type=datetime-local],select{max-width:none;font-size:16px}
+  .range-row{grid-template-columns:1fr;gap:4px}
+  .range-row .range-name{font-size:.85rem}
+  .time-part{justify-content:flex-start}
+  .time-part input[type=time],.time-part select{font-size:16px;min-height:44px}
+  .range-foot button.btn-reset{width:auto;margin-top:0}
   button{width:100%;margin-top:20px;padding:13px 16px;font-size:1.05rem}
   .wrap{overflow-x:visible}
   table.responsive{border:none;background:transparent}
@@ -1142,17 +1162,36 @@ fn page_new(app: &Arc<App>, query: &BTreeMap<String, String>) -> Response {
          </select>\
          <label for=\"timestamp\">Pacing timestamp</label>\
          <select id=\"timestamp\" name=\"timestamp\"><option value=\"ts_recv\">ts_recv (default)</option><option value=\"ts_event\">ts_event</option></select>\
-         <label for=\"start_time_local\">Start time (optional, your local time)</label>\
-         <input type=\"datetime-local\" id=\"start_time_local\" step=\"1\">\
+         <label>Time window (optional, your local time)</label>\
+         <div class=\"range-box\" id=\"range-box\">\
+         <div class=\"range-row\">\
+         <span class=\"range-name\">Start</span>\
+         <input type=\"range\" id=\"start_slider\" min=\"0\" max=\"0\" step=\"1\" value=\"0\" disabled aria-label=\"Start time slider\">\
+         <div class=\"time-part\">\
+         <select id=\"start_date_local\" class=\"day-select\" hidden disabled aria-label=\"Start date\"></select>\
+         <input type=\"time\" id=\"start_time_local\" step=\"1\" disabled aria-label=\"Start time\">\
+         </div>\
+         </div>\
+         <div class=\"range-row\">\
+         <span class=\"range-name\">End</span>\
+         <input type=\"range\" id=\"end_slider\" min=\"0\" max=\"0\" step=\"1\" value=\"0\" disabled aria-label=\"End time slider\">\
+         <div class=\"time-part\">\
+         <select id=\"end_date_local\" class=\"day-select\" hidden disabled aria-label=\"End date\"></select>\
+         <input type=\"time\" id=\"end_time_local\" step=\"1\" disabled aria-label=\"End time\">\
+         </div>\
+         </div>\
+         <div class=\"range-foot\">\
+         <span class=\"mono\" id=\"range-selected\">—</span>\
+         <button type=\"button\" class=\"btn-reset\" id=\"range_reset\" disabled>Full file</button>\
+         </div>\
+         </div>\
          <input type=\"hidden\" id=\"start_time\" name=\"start_time\">\
-         <label for=\"end_time_local\">End time (optional, inclusive, your local time)</label>\
-         <input type=\"datetime-local\" id=\"end_time_local\" step=\"1\">\
          <input type=\"hidden\" id=\"end_time\" name=\"end_time\">\
          <p class=\"muted\" id=\"range-hint\">{span_hint}</p>\
-         <p class=\"muted\">The time window filters on ts_recv (the archive's sort order); \
-         leave either bound blank to run from the start or through the end of the file. \
-         Your browser converts the picked local times to UTC on submit (enable JavaScript \
-         for the time pickers).</p>\
+         <p class=\"muted\">Drag the sliders or type an exact local time to narrow the window; \
+         \"Full file\" resets to the file's whole data span. The window filters on ts_recv \
+         (the archive's sort order), end inclusive. Your browser converts the local times \
+         to UTC on submit (JavaScript required).</p>\
          <p class=\"muted\">Fixed flags: producer on cpu 5, consumer on cpu 9, aeron:ipc stream 1001, \
          --ipc host, --shm-size 2g, --cap-add SYS_NICE, --ulimit rtprio=80, --timer-slack-ns 1000.</p>\
          <button type=\"submit\">Start replay</button>\
@@ -1167,61 +1206,195 @@ const NEW_RUN_JS: &str = r#"<script>
 (function () {
   var file = document.getElementById('file');
   var hint = document.getElementById('range-hint');
-  var inputs = [document.getElementById('start_time_local'), document.getElementById('end_time_local')];
+  var sliderS = document.getElementById('start_slider');
+  var sliderE = document.getElementById('end_slider');
+  var timeS = document.getElementById('start_time_local');
+  var timeE = document.getElementById('end_time_local');
+  var dateS = document.getElementById('start_date_local');
+  var dateE = document.getElementById('end_date_local');
+  var resetBtn = document.getElementById('range_reset');
+  var selLabel = document.getElementById('range-selected');
+  var hiddenS = document.getElementById('start_time');
+  var hiddenE = document.getElementById('end_time');
+  var range = null;
+  var cur = { s: 0, e: 0 };
+  var multiDay = false;
+
   function pad(n) { return String(n).padStart(2, '0'); }
   function local(ms) {
     return new Date(ms).toLocaleString(undefined, {
       year: 'numeric', month: '2-digit', day: '2-digit',
-      hour: '2-digit', minute: '2-digit', second: '2-digit'
+      hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false
     });
   }
-  function localInput(ms) {
-    var d = new Date(ms);
-    return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + 'T' +
-      pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds());
-  }
   function utc(ms) {
-    return new Date(ms).toISOString().replace('.000Z', 'Z');
+    return new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z');
   }
-  function showHint() {
+  function dayKey(ms) {
+    var d = new Date(ms);
+    return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate());
+  }
+  function dayLabel(ms) {
+    return new Date(ms).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+  }
+  function timeStr(ms) {
+    var d = new Date(ms);
+    return pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds());
+  }
+  function clamp(v, lo, hi) { return Math.min(hi, Math.max(lo, v)); }
+  function dur(ms) {
+    var t = Math.max(0, Math.round(ms / 1000));
+    var h = Math.floor(t / 3600), m = Math.floor((t % 3600) / 60), s = t % 60;
+    if (h > 0) return h + 'h ' + pad(m) + 'm ' + pad(s) + 's';
+    if (m > 0) return m + 'm ' + pad(s) + 's';
+    return s + 's';
+  }
+  function parseDay(key) {
+    var p = key.split('-');
+    return { y: Number(p[0]), m: Number(p[1]), d: Number(p[2]) };
+  }
+  function fillDays(sel) {
+    sel.innerHTML = '';
+    var d = new Date(range.s0);
+    d.setHours(0, 0, 0, 0);
+    var endKey = dayKey(range.e0);
+    var guard = 0;
+    while (dayKey(d.getTime()) <= endKey && guard++ < 731) {
+      var o = document.createElement('option');
+      o.value = dayKey(d.getTime());
+      o.textContent = dayLabel(d.getTime());
+      sel.appendChild(o);
+      d.setDate(d.getDate() + 1);
+    }
+  }
+  function readTime(k) {
+    var tEl = k === 'start' ? timeS : timeE;
+    var dEl = k === 'start' ? dateS : dateE;
+    var t = tEl.value;
+    if (!t) return null;
+    var p = t.split(':');
+    if (p.length < 2) return null;
+    var dayKeyStr = multiDay ? dEl.value : dayKey(range.s0);
+    if (!dayKeyStr) return null;
+    var day = parseDay(dayKeyStr);
+    var hh = Number(p[0]), mm = Number(p[1]), ss = p.length > 2 ? Number(p[2]) : 0;
+    if (isNaN(hh) || isNaN(mm) || isNaN(ss)) return null;
+    var ms = new Date(day.y, day.m - 1, day.d, hh, mm, ss, 0).getTime();
+    if (isNaN(ms)) return null;
+    return Math.round(ms / 1000) * 1000;
+  }
+  function render() {
+    if (!range) return;
+    sliderS.value = String(Math.round((cur.s - range.s0) / 1000));
+    sliderE.value = String(Math.round((cur.e - range.s0) / 1000));
+    timeS.value = timeStr(cur.s);
+    timeE.value = timeStr(cur.e);
+    if (multiDay) {
+      dateS.value = dayKey(cur.s);
+      dateE.value = dayKey(cur.e);
+    }
+    hiddenS.value = utc(cur.s);
+    hiddenE.value = utc(cur.e);
+    selLabel.textContent = 'Window: ' + dur(cur.e - cur.s) + ' of ' + dur(range.e0 - range.s0);
+  }
+  function setStart(ms) {
+    if (!range) return;
+    cur.s = clamp(Math.round(ms / 1000) * 1000, range.s0, range.e0);
+    if (cur.e < cur.s) cur.e = cur.s;
+    render();
+  }
+  function setEnd(ms) {
+    if (!range) return;
+    cur.e = clamp(Math.round(ms / 1000) * 1000, range.s0, range.e0);
+    if (cur.s > cur.e) cur.s = cur.e;
+    render();
+  }
+  function disableAll() {
+    [sliderS, sliderE, timeS, timeE, dateS, dateE, resetBtn].forEach(function (el) { el.disabled = true; });
+    [timeS, timeE].forEach(function (el) { el.value = ''; });
+    hiddenS.value = '';
+    hiddenE.value = '';
+    selLabel.textContent = '\u2014';
+    dateS.hidden = true;
+    dateE.hidden = true;
+  }
+  function showRange() {
     if (!file || !hint) return;
     var opt = file.options[file.selectedIndex];
     if (!opt) return;
     var rawS = opt.getAttribute('data-start-ms');
     var rawE = opt.getAttribute('data-end-ms');
-    var s = Number(rawS), e = Number(rawE);
-    var known = rawS !== '' && rawE !== '' && s > 0 && e >= s;
+    var sMs = Number(rawS), eMs = Number(rawE);
+    var known = rawS !== '' && rawE !== '' && sMs > 0 && eMs >= sMs;
     if (!known) {
+      range = null;
+      disableAll();
       hint.textContent = 'Determining the actual data span in the background \u2014 reload in a few seconds to set time bounds.';
-      inputs.forEach(function (el) {
-        if (el) { el.disabled = true; el.value = ''; el.removeAttribute('min'); el.removeAttribute('max'); }
-      });
       return;
     }
-    var minMs = Math.floor(s / 1000) * 1000;
-    var maxMs = Math.ceil(e / 1000) * 1000;
-    var minV = localInput(minMs), maxV = localInput(maxMs);
-    inputs.forEach(function (el) {
-      if (el) { el.disabled = false; el.min = minV; el.max = maxV; }
-    });
-    hint.textContent = 'Data span: ' + local(s) + ' \u2192 ' + local(e) +
-      ' (local; UTC ' + utc(s) + ' \u2192 ' + utc(e) + ')';
+    var s0 = Math.floor(sMs / 1000) * 1000;
+    var e0 = Math.ceil(eMs / 1000) * 1000;
+    if (e0 <= s0) e0 = s0 + 1000;
+    range = { s0: s0, e0: e0 };
+    var steps = Math.round((e0 - s0) / 1000);
+    [sliderS, sliderE].forEach(function (sl) { sl.min = '0'; sl.max = String(steps); sl.step = '1'; });
+    multiDay = dayKey(s0) !== dayKey(e0);
+    [dateS, dateE].forEach(function (sel) { sel.hidden = !multiDay; });
+    if (multiDay) { fillDays(dateS); fillDays(dateE); }
+    [sliderS, sliderE, timeS, timeE, resetBtn].forEach(function (el) { el.disabled = false; });
+    if (multiDay) { dateS.disabled = false; dateE.disabled = false; }
+    cur.s = s0;
+    cur.e = e0;
+    render();
+    hint.textContent = 'Data span: ' + local(sMs) + ' \u2192 ' + local(eMs) +
+      ' (' + dur(eMs - sMs) + '; UTC ' + utc(sMs) + ' \u2192 ' + utc(eMs) + ')';
   }
-  if (file) { file.addEventListener('change', showHint); showHint(); }
+  if (file) { file.addEventListener('change', showRange); showRange(); }
+
+  sliderS.addEventListener('input', function () {
+    if (!range) return;
+    setStart(range.s0 + Number(sliderS.value) * 1000);
+  });
+  sliderE.addEventListener('input', function () {
+    if (!range) return;
+    setEnd(range.s0 + Number(sliderE.value) * 1000);
+  });
+  timeS.addEventListener('change', function () {
+    if (!range) return;
+    var ms = readTime('start');
+    if (ms === null) { render(); } else { setStart(ms); }
+  });
+  timeE.addEventListener('change', function () {
+    if (!range) return;
+    var ms = readTime('end');
+    if (ms === null) { render(); } else { setEnd(ms); }
+  });
+  dateS.addEventListener('change', function () {
+    if (!range) return;
+    var ms = readTime('start');
+    if (ms === null) { render(); } else { setStart(ms); }
+  });
+  dateE.addEventListener('change', function () {
+    if (!range) return;
+    var ms = readTime('end');
+    if (ms === null) { render(); } else { setEnd(ms); }
+  });
+  resetBtn.addEventListener('click', function () {
+    if (!range) return;
+    cur.s = range.s0;
+    cur.e = range.e0;
+    render();
+  });
   var form = document.querySelector('form');
   if (form) {
     form.addEventListener('submit', function () {
-      ['start', 'end'].forEach(function (k) {
-        var src = document.getElementById(k + '_time_local');
-        var dst = document.getElementById(k + '_time');
-        if (!src || !dst) return;
-        if (!src.disabled && src.value) {
-          var d = new Date(src.value);
-          dst.value = isNaN(d.getTime()) ? '' : d.toISOString().replace('.000Z', 'Z');
-        } else {
-          dst.value = '';
-        }
-      });
+      if (!range) { hiddenS.value = ''; hiddenE.value = ''; return; }
+      var ms = readTime('start');
+      if (ms !== null) cur.s = clamp(Math.round(ms / 1000) * 1000, range.s0, range.e0);
+      ms = readTime('end');
+      if (ms !== null) cur.e = clamp(Math.round(ms / 1000) * 1000, range.s0, range.e0);
+      if (cur.s > cur.e) cur.s = cur.e;
+      render();
     });
   }
 })();
