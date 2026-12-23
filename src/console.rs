@@ -1779,6 +1779,8 @@ struct RunRow {
     lag_p99_ns: Option<i64>,
     transport_p50_ns: Option<i64>,
     realtime_multiple: Option<f64>,
+    data_span_ns: Option<u64>,
+    elapsed_ns: Option<u64>,
     unpaced: bool,
     error: Option<String>,
     reason: Option<String>,
@@ -1840,6 +1842,16 @@ fn read_run_row(run_dir: &Path, id: &str) -> Option<RunRow> {
         .and_then(|s| s.get("realtime_multiple"))
         .and_then(Value::as_f64)
         .filter(|m| *m > 0.0);
+    let data_span_ns = summary
+        .as_ref()
+        .and_then(|s| s.get("data_span_ns"))
+        .and_then(Value::as_u64)
+        .filter(|n| *n > 0);
+    let elapsed_ns = summary
+        .as_ref()
+        .and_then(|s| s.get("elapsed_ns"))
+        .and_then(Value::as_u64)
+        .filter(|n| *n > 0);
     let unpaced = summary
         .as_ref()
         .and_then(|s| s.get("pacing_mode"))
@@ -1885,6 +1897,8 @@ fn read_run_row(run_dir: &Path, id: &str) -> Option<RunRow> {
         lag_p99_ns,
         transport_p50_ns,
         realtime_multiple,
+        data_span_ns,
+        elapsed_ns,
         unpaced,
         error: doc
             .get("error")
@@ -1963,6 +1977,41 @@ fn fmt_realtime_multiple(m: f64) -> String {
     }
 }
 
+/// Compact human duration for spelling out a replay speed, e.g. "1h 5m" or
+/// "10s" (so "939× realtime" can read "1h 5m of data in 10s").
+fn fmt_duration_words(ns: u64) -> String {
+    let secs = ns as f64 / 1_000_000_000.0;
+    if secs >= 3600.0 {
+        let total = ns / 1_000_000_000;
+        let h = total / 3600;
+        let m = (total % 3600) / 60;
+        if m > 0 {
+            format!("{h}h {m}m")
+        } else {
+            format!("{h}h")
+        }
+    } else if secs >= 60.0 {
+        let total = ns / 1_000_000_000;
+        let m = total / 60;
+        let s = total % 60;
+        if s > 0 {
+            format!("{m}m {s}s")
+        } else {
+            format!("{m}m")
+        }
+    } else if secs >= 1.0 {
+        if (secs - secs.round()).abs() < 0.05 {
+            format!("{:.0}s", secs)
+        } else {
+            format!("{:.1}s", secs)
+        }
+    } else if secs >= 0.001 {
+        format!("{:.0}ms", secs * 1000.0)
+    } else {
+        format!("{:.0}µs", secs * 1_000_000.0)
+    }
+}
+
 fn fmt_span_ns(ns: u64) -> String {
     let secs = ns as f64 / 1_000_000_000.0;
     if secs >= 3600.0 {
@@ -2011,9 +2060,15 @@ fn page_runs(app: &Arc<App>, query: &BTreeMap<String, String>) -> Response {
         };
         let transport = fmt_opt_us(r.transport_p50_ns);
         let speed = if r.unpaced {
-            match r.realtime_multiple {
-                Some(m) => format!("unpaced ({} realtime)", fmt_realtime_multiple(m)),
-                None => "inf".to_string(),
+            match (r.realtime_multiple, r.data_span_ns, r.elapsed_ns) {
+                (Some(m), Some(span), Some(elapsed)) => format!(
+                    "unpaced: {} of data in {} ({} realtime)",
+                    fmt_duration_words(span),
+                    fmt_duration_words(elapsed),
+                    fmt_realtime_multiple(m)
+                ),
+                (Some(m), _, _) => format!("unpaced ({} realtime)", fmt_realtime_multiple(m)),
+                _ => "inf".to_string(),
             }
         } else {
             r.speed.clone()
@@ -2346,14 +2401,25 @@ fn page_run_detail(app: &Arc<App>, run_id: &str) -> Response {
         ));
         let multiple = sum["realtime_multiple"].as_f64().unwrap_or(0.0);
         if multiple > 0.0 {
+            let span = sum["data_span_ns"].as_u64().unwrap_or(0);
+            let elapsed = sum["elapsed_ns"].as_u64().unwrap_or(0);
+            let sub = if span > 0 && elapsed > 0 {
+                format!(
+                    "{} of data replayed in {} wall time",
+                    fmt_duration_words(span),
+                    fmt_duration_words(elapsed)
+                )
+            } else {
+                format!(
+                    "data span {} over wall {}",
+                    fmt_span_ns(span),
+                    fmt_span_ns(elapsed)
+                )
+            };
             cards.push_str(&card(
                 "Realtime multiple",
                 format!("{} realtime", fmt_realtime_multiple(multiple)),
-                format!(
-                    "data span {} over wall {}",
-                    fmt_span_ns(sum["data_span_ns"].as_u64().unwrap_or(0)),
-                    fmt_span_ns(sum["elapsed_ns"].as_u64().unwrap_or(0))
-                ),
+                sub,
             ));
         }
     }
@@ -2831,6 +2897,15 @@ mod tests {
         assert_eq!(floor_second(2_000_000_000), 2_000_000_000);
         assert_eq!(ceil_second(1_500_000_000), 2_000_000_000);
         assert_eq!(ceil_second(2_000_000_000), 2_000_000_000);
+    }
+
+    #[test]
+    fn duration_words_spell_out_replay_speed() {
+        assert_eq!(fmt_duration_words(3_900_000_000_000), "1h 5m");
+        assert_eq!(fmt_duration_words(10_000_000_000), "10s");
+        assert_eq!(fmt_duration_words(150_000_000_000), "2m 30s");
+        assert_eq!(fmt_duration_words(2_500_000_000), "2.5s");
+        assert_eq!(fmt_duration_words(400_000_000), "400ms");
     }
 
     #[test]
