@@ -2149,20 +2149,28 @@ fn page_runs(app: &Arc<App>, query: &BTreeMap<String, String>) -> Response {
                         "99% of records were offered within {} of their scheduled target (offer time − target); the slowest 1% were later",
                         fmt_lag_ms(ns)
                     );
-                    if let Some(f) = parse_speed_factor(&r.speed) {
-                        if f > 1.0 {
-                            tip.push_str(&format!(
-                                "; at {} that tail is ≈ {} of data time",
-                                fmt_speed_factor(f),
-                                fmt_duration_words((ns.unsigned_abs() as f64 * f) as u64)
-                            ));
-                        }
+                    if let Some(f) = parse_speed_factor(&r.speed).filter(|f| *f > 1.0) {
+                        let data_time = fmt_duration_words((ns.unsigned_abs() as f64 * f) as u64);
+                        tip.push_str(&format!(
+                            "; at {} that tail is ≈ {} of data time",
+                            fmt_speed_factor(f),
+                            data_time
+                        ));
+                        // Visible without hover so phones can see the
+                        // data-time equivalent too.
+                        format!(
+                            "<span title=\"{}\">{}</span><br><span class=\"muted\">≈ {} data</span>",
+                            esc(&tip),
+                            esc(&fmt_lag_ms(ns)),
+                            esc(&data_time)
+                        )
+                    } else {
+                        format!(
+                            "<span title=\"{}\">{}</span>",
+                            esc(&tip),
+                            esc(&fmt_lag_ms(ns))
+                        )
                     }
-                    format!(
-                        "<span title=\"{}\">{}</span>",
-                        esc(&tip),
-                        esc(&fmt_lag_ms(ns))
-                    )
                 }
                 None => "—".to_string(),
             }
@@ -2261,12 +2269,12 @@ fn page_runs(app: &Arc<App>, query: &BTreeMap<String, String>) -> Response {
         .unwrap_or_default();
     let body = format!(
         "<h1>Runs {filter_note}</h1><p class=\"muted\"><span id=\"runs-count\">{} run(s)</span> under <span class=\"mono\">{}</span> · updates automatically.</p>\
+         <p class=\"muted\">Lag p99 = 99% of records offered within this delay of their scheduled target (offer − target); the slowest 1% were later. \
+         At N× speed multiply by N for data-time (e.g. 64.5 ms at 1000× ≈ 64.5 s of data). \
+         Drift = net lag change from first to last record (|drift| ≤ 1 ms is negligible).</p>\
          <div class=\"wrap\"><table class=\"responsive\"><thead><tr><th>When (local)</th><th>Run</th><th>File</th><th>Speed</th><th>Records</th>\
          <th>Status</th><th>Drift</th><th title=\"Lag = offer time − scheduled target time. P99 = 99% of records were offered within this delay of target; the slowest 1% were later.\">Lag p99</th><th>Transport p50</th><th>Duration</th></tr></thead>\
-         <tbody id=\"runs-body\">{rows}</tbody></table></div>\
-         <p class=\"muted\">Lag p99: 99% of records were offered within this delay of their scheduled target time (offer − target); the slowest 1% were later. \
-         At N× speed, multiply by N for the equivalent data-time delay (e.g. 64.5 ms at 1000× ≈ 64.5 s of data time). \
-         Drift: net change in lag from first to last record (|drift| ≤ 1 ms is negligible).</p>{runs_js}",
+         <tbody id=\"runs-body\">{rows}</tbody></table></div>{runs_js}",
         all.len(),
         esc(&app.cfg.runs_dir.display().to_string()),
         runs_js = RUNS_JS,
