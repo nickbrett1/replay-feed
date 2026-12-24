@@ -2089,7 +2089,6 @@ const RUNS_JS: &str = r#"<script>
   var POLL_MS = 2000;
   var IDLE_POLL_MS = 10000;
   var tbody = document.getElementById('runs-body');
-  var countEl = document.getElementById('runs-count');
   if (!tbody) return;
   var busy = false;
   var live = tbody.getAttribute('data-live') === 'true';
@@ -2112,9 +2111,6 @@ const RUNS_JS: &str = r#"<script>
           tbody.innerHTML = d.rows;
           tbody.setAttribute('data-version', ver);
           if (window.replayLocalizeTimes) window.replayLocalizeTimes(tbody);
-        }
-        if (d.count && countEl && countEl.textContent !== d.count) {
-          countEl.textContent = d.count;
         }
         if (typeof d.live === 'boolean') {
           live = d.live;
@@ -2314,16 +2310,10 @@ fn page_runs(app: &Arc<App>, query: &BTreeMap<String, String>) -> Response {
         })
         .unwrap_or_default();
     let body = format!(
-        "<h1>Runs {filter_note}</h1><p class=\"muted\"><span id=\"runs-count\">{} run(s)</span> under <span class=\"mono\">{}</span> · updates automatically.</p>\
-         <p class=\"muted\">Lag p99 = 99% of records offered within this delay of their scheduled target (offer − target); the slowest 1% were later. \
-         At N× speed multiply by N for data-time (e.g. 64.5 ms at 1000× ≈ 64.5 s of data). \
-         Drift = net lag change from first to last record (|drift| ≤ 1 ms is negligible). \
-         Transport p50 = time from producer offer() returning to the consumer reading the message over Aeron IPC shared memory (excludes scheduling wait and consumer processing).</p>\
+        "<h1>Runs {filter_note}</h1>\
          <div class=\"wrap\"><table class=\"responsive\"><thead><tr><th>When (local)</th><th>Run</th><th>File</th><th>Speed</th><th>Records</th>\
          <th>Status</th><th>Drift</th><th title=\"Lag = offer time − scheduled target time. P99 = 99% of records were offered within this delay of target; the slowest 1% were later.\">Lag p99</th><th>Transport p50</th><th>Duration</th></tr></thead>\
          <tbody id=\"runs-body\" data-version=\"{version}\" data-live=\"{any_live}\">{rows}</tbody></table></div>{runs_js}",
-        all.len(),
-        esc(&app.cfg.runs_dir.display().to_string()),
         version = version,
         any_live = any_live,
         runs_js = RUNS_JS,
