@@ -2031,6 +2031,40 @@ fn fmt_duration_words(ns: u64) -> String {
     }
 }
 
+/// Human-readable lag for offer-vs-target delay: milliseconds once >= 1 ms,
+/// microseconds below that.
+fn fmt_lag_ms(ns: i64) -> String {
+    let abs = ns.unsigned_abs();
+    if abs >= 1_000_000_000 {
+        format!("{:.2} s", ns as f64 / 1_000_000_000.0)
+    } else if abs >= 1_000_000 {
+        format!("{:.3} ms", ns as f64 / 1_000_000.0)
+    } else {
+        fmt_us(ns)
+    }
+}
+
+fn parse_speed_factor(raw: &str) -> Option<f64> {
+    let t = raw.trim().trim_end_matches('x').trim();
+    if t.is_empty() || t == "inf" || t == "unpaced" || t == "∞" {
+        return None;
+    }
+    let v: f64 = t.parse().ok()?;
+    if v.is_finite() && v > 0.0 {
+        Some(v)
+    } else {
+        None
+    }
+}
+
+fn fmt_speed_factor(f: f64) -> String {
+    if (f - f.round()).abs() < 1e-9 {
+        format!("{:.0}×", f)
+    } else {
+        format!("{f}×")
+    }
+}
+
 fn fmt_span_ns(ns: u64) -> String {
     let secs = ns as f64 / 1_000_000_000.0;
     if secs >= 3600.0 {
@@ -2109,7 +2143,29 @@ fn page_runs(app: &Arc<App>, query: &BTreeMap<String, String>) -> Response {
         let lag = if r.unpaced {
             "— (unpaced)".to_string()
         } else {
-            r.lag_p99_ns.map(fmt_us).unwrap_or_else(|| "—".to_string())
+            match r.lag_p99_ns {
+                Some(ns) => {
+                    let mut tip = format!(
+                        "99% of records were offered within {} of their scheduled target (offer time − target); the slowest 1% were later",
+                        fmt_lag_ms(ns)
+                    );
+                    if let Some(f) = parse_speed_factor(&r.speed) {
+                        if f > 1.0 {
+                            tip.push_str(&format!(
+                                "; at {} that tail is ≈ {} of data time",
+                                fmt_speed_factor(f),
+                                fmt_duration_words((ns.unsigned_abs() as f64 * f) as u64)
+                            ));
+                        }
+                    }
+                    format!(
+                        "<span title=\"{}\">{}</span>",
+                        esc(&tip),
+                        esc(&fmt_lag_ms(ns))
+                    )
+                }
+                None => "—".to_string(),
+            }
         };
         let transport = fmt_opt_us(r.transport_p50_ns);
         let speed = if r.unpaced {
@@ -2206,8 +2262,11 @@ fn page_runs(app: &Arc<App>, query: &BTreeMap<String, String>) -> Response {
     let body = format!(
         "<h1>Runs {filter_note}</h1><p class=\"muted\"><span id=\"runs-count\">{} run(s)</span> under <span class=\"mono\">{}</span> · updates automatically.</p>\
          <div class=\"wrap\"><table class=\"responsive\"><thead><tr><th>When (local)</th><th>Run</th><th>File</th><th>Speed</th><th>Records</th>\
-         <th>Status</th><th>Drift</th><th>Lag p99</th><th>Transport p50</th><th>Duration</th></tr></thead>\
-         <tbody id=\"runs-body\">{rows}</tbody></table></div>{runs_js}",
+         <th>Status</th><th>Drift</th><th title=\"Lag = offer time − scheduled target time. P99 = 99% of records were offered within this delay of target; the slowest 1% were later.\">Lag p99</th><th>Transport p50</th><th>Duration</th></tr></thead>\
+         <tbody id=\"runs-body\">{rows}</tbody></table></div>\
+         <p class=\"muted\">Lag p99: 99% of records were offered within this delay of their scheduled target time (offer − target); the slowest 1% were later. \
+         At N× speed, multiply by N for the equivalent data-time delay (e.g. 64.5 ms at 1000× ≈ 64.5 s of data time). \
+         Drift: net change in lag from first to last record (|drift| ≤ 1 ms is negligible).</p>{runs_js}",
         all.len(),
         esc(&app.cfg.runs_dir.display().to_string()),
         runs_js = RUNS_JS,
@@ -2404,15 +2463,62 @@ fn page_run_detail(app: &Arc<App>, run_id: &str) -> Response {
                 ),
             ));
         } else {
+            let p99 = lag["p99_ns"].as_i64().unwrap_or(0);
+            let p999 = lag["p999_ns"].as_i64().unwrap_or(0);
+            let max = lag["max_ns"].as_i64().unwrap_or(0);
+            let mut sub = format!(
+                "p99 {} · p999 {} · max {}",
+                fmt_lag_ms(p99),
+                fmt_lag_ms(p999),
+                fmt_lag_ms(max)
+            );
+            if p99 > 0 {
+                sub.push_str(&format!(
+                    "<br>99% of records were offered within {} of their scheduled target; the slowest 1% were later.",
+                    fmt_lag_ms(p99)
+                ));
+                let speed_factor = params
+                    .get("speed")
+                    .and_then(Value::as_str)
+                    .and_then(parse_speed_factor)
+                    .or_else(|| {
+                        sum.get("speed")
+                            .and_then(Value::as_str)
+                            .and_then(parse_speed_factor)
+                    });
+                if let Some(f) = speed_factor.filter(|f| *f > 1.0) {
+                    sub.push_str(&format!(
+                        " At {}, that tail ≈ {} of data time.",
+                        fmt_speed_factor(f),
+                        fmt_duration_words((p99.unsigned_abs() as f64 * f) as u64)
+                    ));
+                }
+                let wake_p99 = sum
+                    .pointer("/metric5_throttle_gaps/wake_overshoot_ns/p99_ns")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                let bp_episodes = sum
+                    .pointer("/metric3_backpressure/episodes")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                if wake_p99 > 0 && wake_p99 as f64 >= 0.8 * p99 as f64 && bp_episodes == 0 {
+                    sub.push_str(&format!(
+                        " Tail matches wake-up overshoot p99 {} with no back-pressure — OS scheduling delay, not Aeron congestion.",
+                        fmt_lag_ms(wake_p99)
+                    ));
+                } else if bp_episodes > 0 {
+                    sub.push_str(" Includes back-pressure stalls.");
+                } else if wake_p99 > 0 {
+                    sub.push_str(&format!(
+                        " Wake-up overshoot p99 was {}.",
+                        fmt_lag_ms(wake_p99)
+                    ));
+                }
+            }
             cards.push_str(&card(
                 "Metric 1 · lag p50",
                 fmt_opt_us(lag.get("p50_ns").and_then(Value::as_i64)),
-                format!(
-                    "p99 {} · p999 {} · max {}",
-                    fmt_us(lag["p99_ns"].as_i64().unwrap_or(0)),
-                    fmt_us(lag["p999_ns"].as_i64().unwrap_or(0)),
-                    fmt_us(lag["max_ns"].as_i64().unwrap_or(0))
-                ),
+                sub,
             ));
         }
         let drift = &sum["metric2_drift"];
@@ -2962,6 +3068,18 @@ mod tests {
         assert_eq!(floor_second(2_000_000_000), 2_000_000_000);
         assert_eq!(ceil_second(1_500_000_000), 2_000_000_000);
         assert_eq!(ceil_second(2_000_000_000), 2_000_000_000);
+    }
+
+    #[test]
+    fn lag_formatting_and_speed_parse() {
+        assert_eq!(fmt_lag_ms(64_535_646), "64.536 ms");
+        assert_eq!(fmt_lag_ms(21_514), "21.514 µs");
+        assert_eq!(fmt_lag_ms(2_500_000_000), "2.50 s");
+        assert_eq!(parse_speed_factor("1000"), Some(1000.0));
+        assert_eq!(parse_speed_factor("1000x"), Some(1000.0));
+        assert_eq!(parse_speed_factor("1"), Some(1.0));
+        assert_eq!(parse_speed_factor("inf"), None);
+        assert_eq!(parse_speed_factor("unpaced"), None);
     }
 
     #[test]
