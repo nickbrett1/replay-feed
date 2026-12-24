@@ -2175,7 +2175,13 @@ fn page_runs(app: &Arc<App>, query: &BTreeMap<String, String>) -> Response {
                 None => "—".to_string(),
             }
         };
-        let transport = fmt_opt_us(r.transport_p50_ns);
+        let transport = match r.transport_p50_ns {
+            Some(ns) => format!(
+                "<span title=\"Transport p50 = time from producer offer() returning to the consumer reading the message over Aeron IPC (shared memory). Excludes target scheduling wait and consumer processing.\">{}</span>",
+                esc(&fmt_us(ns))
+            ),
+            None => "—".to_string(),
+        };
         let speed = if r.unpaced {
             match (r.realtime_multiple, r.data_span_ns, r.elapsed_ns) {
                 (Some(m), Some(span), Some(elapsed)) => format!(
@@ -2271,7 +2277,8 @@ fn page_runs(app: &Arc<App>, query: &BTreeMap<String, String>) -> Response {
         "<h1>Runs {filter_note}</h1><p class=\"muted\"><span id=\"runs-count\">{} run(s)</span> under <span class=\"mono\">{}</span> · updates automatically.</p>\
          <p class=\"muted\">Lag p99 = 99% of records offered within this delay of their scheduled target (offer − target); the slowest 1% were later. \
          At N× speed multiply by N for data-time (e.g. 64.5 ms at 1000× ≈ 64.5 s of data). \
-         Drift = net lag change from first to last record (|drift| ≤ 1 ms is negligible).</p>\
+         Drift = net lag change from first to last record (|drift| ≤ 1 ms is negligible). \
+         Transport p50 = time from producer offer() returning to the consumer reading the message over Aeron IPC shared memory (excludes scheduling wait and consumer processing).</p>\
          <div class=\"wrap\"><table class=\"responsive\"><thead><tr><th>When (local)</th><th>Run</th><th>File</th><th>Speed</th><th>Records</th>\
          <th>Status</th><th>Drift</th><th title=\"Lag = offer time − scheduled target time. P99 = 99% of records were offered within this delay of target; the slowest 1% were later.\">Lag p99</th><th>Transport p50</th><th>Duration</th></tr></thead>\
          <tbody id=\"runs-body\">{rows}</tbody></table></div>{runs_js}",
@@ -2630,7 +2637,7 @@ fn page_run_detail(app: &Arc<App>, run_id: &str) -> Response {
                 "Metric 4 · end-to-end p50",
                 fmt_opt_us(a.pointer("/e2e_latency_ns/p50_ns").and_then(Value::as_i64)),
                 format!(
-                    "p99 {} · max {}{}",
+                    "p99 {} · max {}{}<br>Consumer read time − scheduled target = producer lag (Metric 1) + transport; everything except transport is wake-up/scheduling delay.",
                     fmt_us(
                         a.pointer("/e2e_latency_ns/p99_ns")
                             .and_then(Value::as_i64)
@@ -2645,24 +2652,40 @@ fn page_run_detail(app: &Arc<App>, run_id: &str) -> Response {
                 ),
             ));
         }
-        cards.push_str(&card(
-            "Transport p50",
-            fmt_opt_us(
-                a.pointer("/transport_cost_ns/p50_ns")
-                    .and_then(Value::as_i64),
-            ),
-            format!(
-                "p99 {} · matched {} / produced {}{}",
-                fmt_us(
-                    a.pointer("/transport_cost_ns/p99_ns")
-                        .and_then(Value::as_i64)
-                        .unwrap_or(0)
-                ),
-                a["matched"].as_u64().unwrap_or(0),
-                a["seqs_produced"].as_u64().unwrap_or(0),
-                sampled_note
-            ),
-        ));
+        let t_p50 = a
+            .pointer("/transport_cost_ns/p50_ns")
+            .and_then(Value::as_i64);
+        let t_p99 = a
+            .pointer("/transport_cost_ns/p99_ns")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let e2e_p50 = a.pointer("/e2e_latency_ns/p50_ns").and_then(Value::as_i64);
+        let mut t_sub = format!(
+            "p99 {} · matched {} / produced {}{}<br>Time from producer offer() return to consumer read over Aeron IPC (shared memory); excludes target wait and consumer processing.",
+            fmt_us(t_p99),
+            a["matched"].as_u64().unwrap_or(0),
+            a["seqs_produced"].as_u64().unwrap_or(0),
+            sampled_note
+        );
+        if let (Some(t), Some(e)) = (t_p50, e2e_p50) {
+            if e > 0 && t >= 0 {
+                let pct = t as f64 * 100.0 / e as f64;
+                let verdict = if pct < 1.0 {
+                    "transport is negligible — the rest is producer wake-up/scheduling"
+                } else if pct < 10.0 {
+                    "transport is a small share"
+                } else {
+                    "transport is a significant share"
+                };
+                t_sub.push_str(&format!(
+                    " That is ≈ {:.2}% of end-to-end p50 ({}): {}.",
+                    pct,
+                    fmt_us(e),
+                    verdict
+                ));
+            }
+        }
+        cards.push_str(&card("Transport p50", fmt_opt_us(t_p50), t_sub));
     }
     if cards.is_empty() {
         cards.push_str("<div class=\"card\"><div class=\"k\">Metrics</div><div class=\"v\">—</div><div class=\"s\">no producer summary yet</div></div>");
