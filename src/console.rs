@@ -1779,6 +1779,7 @@ struct RunRow {
     speed: String,
     drift_ns: Option<i64>,
     drift_fail: Option<bool>,
+    max_drift_ns: Option<i64>,
     lag_p99_ns: Option<i64>,
     transport_p50_ns: Option<i64>,
     realtime_multiple: Option<f64>,
@@ -1832,6 +1833,11 @@ fn read_run_row(run_dir: &Path, id: &str) -> Option<RunRow> {
         .and_then(|s| s.pointer("/metric2_drift/drift_fail"))
         .and_then(Value::as_bool)
         .or_else(|| doc.get("drift_fail").and_then(Value::as_bool));
+    let max_drift_ns = summary
+        .as_ref()
+        .and_then(|s| s.pointer("/metric2_drift/max_drift_ns"))
+        .and_then(Value::as_i64)
+        .filter(|n| *n > 0);
     let lag_p99_ns = summary
         .as_ref()
         .and_then(|s| s.pointer("/metric1_lag_ns/p99_ns"))
@@ -1897,6 +1903,7 @@ fn read_run_row(run_dir: &Path, id: &str) -> Option<RunRow> {
             .to_string(),
         drift_ns,
         drift_fail,
+        max_drift_ns,
         lag_p99_ns,
         transport_p50_ns,
         realtime_multiple,
@@ -1955,6 +1962,15 @@ fn fmt_opt_us(v: Option<i64>) -> String {
         Some(ns) => fmt_us(ns),
         None => "—".to_string(),
     }
+}
+
+/// Drift below this magnitude (1 ms) is timer/wakeup noise, not a trend:
+/// call it out as negligible in the UI so a tiny signed number is not
+/// mistaken for a problem.
+const NEGLIGIBLE_DRIFT_NS: i64 = 1_000_000;
+
+fn drift_is_negligible(drift_ns: i64) -> bool {
+    drift_ns.abs() <= NEGLIGIBLE_DRIFT_NS
 }
 
 fn floor_second(ns: u64) -> u64 {
@@ -2119,11 +2135,18 @@ fn page_runs(app: &Arc<App>, query: &BTreeMap<String, String>) -> Response {
             "n/a (unpaced)".to_string()
         } else {
             match (r.drift_ns, r.drift_fail) {
-                (Some(d), Some(fail)) => format!(
-                    "{:.3} ms{}",
-                    d as f64 / 1_000_000.0,
-                    if fail { " ⚠" } else { "" }
-                ),
+                (Some(d), Some(fail)) if fail => {
+                    format!("{:.3} ms ⚠", d as f64 / 1_000_000.0)
+                }
+                (Some(d), Some(_)) if drift_is_negligible(d) => {
+                    let max_ms = r.max_drift_ns.unwrap_or(100_000_000) as f64 / 1_000_000.0;
+                    format!(
+                        "<span title=\"change in lag from first to last paced record; magnitude ≤ 1 ms is negligible (fail threshold {} ms)\">{:.3} ms</span> <span class=\"badge complete\">negligible</span>",
+                        max_ms,
+                        d as f64 / 1_000_000.0
+                    )
+                }
+                (Some(d), Some(_)) => format!("{:.3} ms", d as f64 / 1_000_000.0),
                 _ => "—".to_string(),
             }
         };
@@ -2395,22 +2418,26 @@ fn page_run_detail(app: &Arc<App>, run_id: &str) -> Response {
         let drift = &sum["metric2_drift"];
         let evaluated = drift["evaluated"].as_bool().unwrap_or(false);
         let drift_fail = drift["drift_fail"].as_bool().unwrap_or(false);
+        let drift_ns = drift["drift_ns"].as_i64().unwrap_or(0);
+        let max_drift_ms =
+            drift["max_drift_ns"].as_i64().unwrap_or(100_000_000) as f64 / 1_000_000.0;
         cards.push_str(&card(
             "Metric 2 · drift",
             if evaluated {
-                format!(
-                    "{:.3} ms",
-                    drift["drift_ns"].as_i64().unwrap_or(0) as f64 / 1_000_000.0
-                )
+                format!("{:.3} ms", drift_ns as f64 / 1_000_000.0)
             } else {
                 "n/a".to_string()
             },
             if !evaluated {
                 "not evaluated (unpaced)".to_string()
             } else if drift_fail {
-                "❌ FAIL (drift > max)".to_string()
+                format!("❌ FAIL (drift > max {max_drift_ms:.0} ms)")
+            } else if drift_is_negligible(drift_ns) {
+                format!(
+                    "✅ pass — negligible (|drift| ≤ 1 ms; fail threshold {max_drift_ms:.0} ms)"
+                )
             } else {
-                "✅ pass".to_string()
+                format!("✅ pass (fail threshold {max_drift_ms:.0} ms)")
             },
         ));
         let bp = &sum["metric3_backpressure"];
@@ -2935,6 +2962,14 @@ mod tests {
         assert_eq!(floor_second(2_000_000_000), 2_000_000_000);
         assert_eq!(ceil_second(1_500_000_000), 2_000_000_000);
         assert_eq!(ceil_second(2_000_000_000), 2_000_000_000);
+    }
+
+    #[test]
+    fn negligible_drift_threshold() {
+        assert!(drift_is_negligible(-32_000));
+        assert!(drift_is_negligible(1_000_000));
+        assert!(!drift_is_negligible(1_000_001));
+        assert!(!drift_is_negligible(-5_000_000));
     }
 
     #[test]
