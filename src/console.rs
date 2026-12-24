@@ -9,8 +9,10 @@
 //! No new dependencies: HTTP server and Docker API client are small std-only
 //! implementations, so the replay binary's dependency surface stays unchanged.
 
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
+use std::hash::{Hash, Hasher};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::net::UnixStream;
@@ -220,7 +222,9 @@ impl Response {
             status,
             content_type: "text/html; charset=utf-8".to_string(),
             body: body.into_bytes(),
-            extra: vec![("Cache-Control".to_string(), "no-store".to_string())],
+            // no-cache (not no-store) keeps pages fresh while still allowing
+            // the browser's back/forward and tab-switch cache to work.
+            extra: vec![("Cache-Control".to_string(), "no-cache".to_string())],
         }
     }
     fn json(status: u16, v: &Value) -> Self {
@@ -2087,21 +2091,22 @@ const RUNS_JS: &str = r#"<script>
   var countEl = document.getElementById('runs-count');
   if (!tbody) return;
   var busy = false;
+  var fragmentUrl = window.location.pathname + window.location.search +
+    (window.location.search ? '&' : '?') + 'fragment=1';
   function poll() {
     if (busy || document.hidden) return;
     busy = true;
-    fetch(window.location.href, { cache: 'no-store', headers: { Accept: 'text/html' } })
-      .then(function (r) { if (!r.ok) throw new Error(r.status); return r.text(); })
-      .then(function (html) {
-        var doc = new DOMParser().parseFromString(html, 'text/html');
-        var newBody = doc.getElementById('runs-body');
-        if (newBody && newBody.innerHTML !== tbody.innerHTML) {
-          tbody.innerHTML = newBody.innerHTML;
+    fetch(fragmentUrl, { cache: 'no-store', headers: { Accept: 'application/json' } })
+      .then(function (r) { if (!r.ok) throw new Error(r.status); return r.json(); })
+      .then(function (d) {
+        var ver = String(d.version);
+        if (ver !== tbody.getAttribute('data-version') && typeof d.rows === 'string') {
+          tbody.innerHTML = d.rows;
+          tbody.setAttribute('data-version', ver);
           if (window.replayLocalizeTimes) window.replayLocalizeTimes(tbody);
         }
-        var newCount = doc.getElementById('runs-count');
-        if (newCount && countEl && newCount.textContent !== countEl.textContent) {
-          countEl.textContent = newCount.textContent;
+        if (d.count && countEl && countEl.textContent !== d.count) {
+          countEl.textContent = d.count;
         }
       })
       .catch(function () {})
@@ -2113,6 +2118,13 @@ const RUNS_JS: &str = r#"<script>
   });
 })();
 </script>"#;
+
+fn rows_version(rows: &str, count: usize) -> String {
+    let mut h = DefaultHasher::new();
+    rows.hash(&mut h);
+    count.hash(&mut h);
+    format!("{:x}", h.finish())
+}
 
 fn page_runs(app: &Arc<App>, query: &BTreeMap<String, String>) -> Response {
     let filter = query.get("file").map(|s| s.trim().to_string());
@@ -2264,6 +2276,17 @@ fn page_runs(app: &Arc<App>, query: &BTreeMap<String, String>) -> Response {
     if rows.is_empty() {
         rows = "<tr><td colspan=\"10\" class=\"muted\">No runs yet. Pick a dataset and press Run.</td></tr>".to_string();
     }
+    let version = rows_version(&rows, all.len());
+    if query.get("fragment").is_some() {
+        return Response::json(
+            200,
+            &json!({
+                "version": version,
+                "count": format!("{} run(s)", all.len()),
+                "rows": rows,
+            }),
+        );
+    }
     let filter_note = filter
         .as_deref()
         .map(|f| {
@@ -2281,9 +2304,10 @@ fn page_runs(app: &Arc<App>, query: &BTreeMap<String, String>) -> Response {
          Transport p50 = time from producer offer() returning to the consumer reading the message over Aeron IPC shared memory (excludes scheduling wait and consumer processing).</p>\
          <div class=\"wrap\"><table class=\"responsive\"><thead><tr><th>When (local)</th><th>Run</th><th>File</th><th>Speed</th><th>Records</th>\
          <th>Status</th><th>Drift</th><th title=\"Lag = offer time − scheduled target time. P99 = 99% of records were offered within this delay of target; the slowest 1% were later.\">Lag p99</th><th>Transport p50</th><th>Duration</th></tr></thead>\
-         <tbody id=\"runs-body\">{rows}</tbody></table></div>{runs_js}",
+         <tbody id=\"runs-body\" data-version=\"{version}\">{rows}</tbody></table></div>{runs_js}",
         all.len(),
         esc(&app.cfg.runs_dir.display().to_string()),
+        version = version,
         runs_js = RUNS_JS,
     );
     Response::html(200, page("Runs", "runs", &body))
@@ -3099,6 +3123,13 @@ mod tests {
         assert_eq!(floor_second(2_000_000_000), 2_000_000_000);
         assert_eq!(ceil_second(1_500_000_000), 2_000_000_000);
         assert_eq!(ceil_second(2_000_000_000), 2_000_000_000);
+    }
+
+    #[test]
+    fn rows_version_changes_with_content() {
+        assert_eq!(rows_version("a", 1), rows_version("a", 1));
+        assert_ne!(rows_version("a", 1), rows_version("b", 1));
+        assert_ne!(rows_version("a", 1), rows_version("a", 2));
     }
 
     #[test]
