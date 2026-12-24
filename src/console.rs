@@ -2087,14 +2087,22 @@ fn fmt_span_ns(ns: u64) -> String {
 const RUNS_JS: &str = r#"<script>
 (function () {
   var POLL_MS = 2000;
+  var IDLE_POLL_MS = 10000;
   var tbody = document.getElementById('runs-body');
   var countEl = document.getElementById('runs-count');
   if (!tbody) return;
   var busy = false;
+  var live = tbody.getAttribute('data-live') === 'true';
+  var timer = null;
   var fragmentUrl = window.location.pathname + window.location.search +
     (window.location.search ? '&' : '?') + 'fragment=1';
+  function schedule() {
+    if (timer) clearTimeout(timer);
+    if (document.hidden) return;
+    timer = setTimeout(poll, live ? POLL_MS : IDLE_POLL_MS);
+  }
   function poll() {
-    if (busy || document.hidden) return;
+    if (busy || document.hidden) { schedule(); return; }
     busy = true;
     fetch(fragmentUrl, { cache: 'no-store', headers: { Accept: 'application/json' } })
       .then(function (r) { if (!r.ok) throw new Error(r.status); return r.json(); })
@@ -2108,13 +2116,18 @@ const RUNS_JS: &str = r#"<script>
         if (d.count && countEl && countEl.textContent !== d.count) {
           countEl.textContent = d.count;
         }
+        if (typeof d.live === 'boolean') {
+          live = d.live;
+          tbody.setAttribute('data-live', String(live));
+        }
       })
       .catch(function () {})
-      .then(function () { busy = false; });
+      .then(function () { busy = false; schedule(); });
   }
-  setInterval(poll, POLL_MS);
+  schedule();
   document.addEventListener('visibilitychange', function () {
     if (!document.hidden) poll();
+    else if (timer) { clearTimeout(timer); timer = null; }
   });
 })();
 </script>"#;
@@ -2277,12 +2290,16 @@ fn page_runs(app: &Arc<App>, query: &BTreeMap<String, String>) -> Response {
         rows = "<tr><td colspan=\"10\" class=\"muted\">No runs yet. Pick a dataset and press Run.</td></tr>".to_string();
     }
     let version = rows_version(&rows, all.len());
+    let any_live = all
+        .iter()
+        .any(|r| r.status == "running" || r.status == "starting");
     if query.get("fragment").is_some() {
         return Response::json(
             200,
             &json!({
                 "version": version,
                 "count": format!("{} run(s)", all.len()),
+                "live": any_live,
                 "rows": rows,
             }),
         );
@@ -2304,10 +2321,11 @@ fn page_runs(app: &Arc<App>, query: &BTreeMap<String, String>) -> Response {
          Transport p50 = time from producer offer() returning to the consumer reading the message over Aeron IPC shared memory (excludes scheduling wait and consumer processing).</p>\
          <div class=\"wrap\"><table class=\"responsive\"><thead><tr><th>When (local)</th><th>Run</th><th>File</th><th>Speed</th><th>Records</th>\
          <th>Status</th><th>Drift</th><th title=\"Lag = offer time − scheduled target time. P99 = 99% of records were offered within this delay of target; the slowest 1% were later.\">Lag p99</th><th>Transport p50</th><th>Duration</th></tr></thead>\
-         <tbody id=\"runs-body\" data-version=\"{version}\">{rows}</tbody></table></div>{runs_js}",
+         <tbody id=\"runs-body\" data-version=\"{version}\" data-live=\"{any_live}\">{rows}</tbody></table></div>{runs_js}",
         all.len(),
         esc(&app.cfg.runs_dir.display().to_string()),
         version = version,
+        any_live = any_live,
         runs_js = RUNS_JS,
     );
     Response::html(200, page("Runs", "runs", &body))
