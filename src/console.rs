@@ -100,7 +100,7 @@ fn parse_args(argv: &[String]) -> Result<Config, String> {
     Ok(cfg)
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 struct DatasetInfo {
     rel: String,
     size: u64,
@@ -120,6 +120,53 @@ struct DatasetInfo {
 }
 
 const RANGE_CACHE_FILE: &str = ".dataset-ranges.json";
+const DATASET_INFO_CACHE_FILE: &str = ".dataset-info.json";
+
+#[derive(Clone, Serialize, Deserialize)]
+struct DatasetInfoCacheEntry {
+    size: u64,
+    mtime: u64,
+    info: DatasetInfo,
+}
+
+fn load_dataset_info_cache(runs_dir: &Path) -> HashMap<String, DatasetInfoCacheEntry> {
+    fs::read_to_string(runs_dir.join(DATASET_INFO_CACHE_FILE))
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default()
+}
+
+fn save_dataset_info_cache(runs_dir: &Path, cache: &HashMap<String, DatasetInfoCacheEntry>) {
+    let value = serde_json::to_value(cache).unwrap_or_else(|_| json!({}));
+    if let Err(e) = write_json_atomic(runs_dir, DATASET_INFO_CACHE_FILE, &value) {
+        eprintln!("saving dataset info cache: {e}");
+    }
+}
+
+/// Fingerprint of a run's small metadata files (mtime in ns, length). Used to
+/// avoid re-reading and re-parsing every run's metrics on each page render
+/// and poll when nothing has changed.
+type RunFingerprint = ((u64, u64), (u64, u64));
+
+fn file_stamp(path: &Path) -> (u64, u64) {
+    let Ok(meta) = fs::metadata(path) else {
+        return (0, 0);
+    };
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    (mtime_ns, meta.len())
+}
+
+fn run_fingerprint(run_dir: &Path) -> RunFingerprint {
+    (
+        file_stamp(&run_dir.join(RUN_JSON)),
+        file_stamp(&run_dir.join(METRICS_JSONL)),
+    )
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 struct RangeCacheEntry {
@@ -142,6 +189,9 @@ struct App {
     range_cache: Mutex<HashMap<String, RangeCacheEntry>>,
     /// Dataset files whose range scan is currently running.
     range_scanning: Mutex<HashSet<String>>,
+    /// Parsed run rows keyed by run id, valid while the run's metadata files
+    /// keep the same fingerprint.
+    run_row_cache: Mutex<HashMap<String, (RunFingerprint, RunRow)>>,
 }
 
 pub fn run(argv: &[String]) -> i32 {
@@ -160,14 +210,20 @@ pub fn run(argv: &[String]) -> i32 {
         return 1;
     }
     let range_cache = load_range_cache(&cfg.runs_dir);
+    let dataset_info_cache = load_dataset_info_cache(&cfg.runs_dir);
+    let datasets_cache = dataset_info_cache
+        .into_iter()
+        .map(|(rel, e)| (rel, (e.size, e.mtime, e.info)))
+        .collect();
     let app = Arc::new(App {
         cfg,
         live: Mutex::new(None),
-        datasets_cache: Mutex::new(HashMap::new()),
+        datasets_cache: Mutex::new(datasets_cache),
         analysis_slot: Mutex::new(None),
         analysis_failed: Mutex::new(HashMap::new()),
         range_cache: Mutex::new(range_cache),
         range_scanning: Mutex::new(HashSet::new()),
+        run_row_cache: Mutex::new(HashMap::new()),
     });
     let listener = match TcpListener::bind(&app.cfg.bind) {
         Ok(l) => l,
@@ -731,6 +787,24 @@ fn save_range_cache(runs_dir: &Path, cache: &HashMap<String, RangeCacheEntry>) {
     }
 }
 
+fn cache_to_entries(
+    cache: &HashMap<String, (u64, u64, DatasetInfo)>,
+) -> HashMap<String, DatasetInfoCacheEntry> {
+    cache
+        .iter()
+        .map(|(rel, (size, mtime, info))| {
+            (
+                rel.clone(),
+                DatasetInfoCacheEntry {
+                    size: *size,
+                    mtime: *mtime,
+                    info: info.clone(),
+                },
+            )
+        })
+        .collect()
+}
+
 fn cached_dataset_range(app: &Arc<App>, rel: &str, size: u64, mtime: u64) -> Option<(u64, u64)> {
     let cache = app.range_cache.lock().ok()?;
     let entry = cache.get(rel)?;
@@ -755,6 +829,7 @@ fn dataset_info(app: &Arc<App>, path: &Path, rel: &str) -> DatasetInfo {
         let info = inspect_dataset(path, rel, size);
         if let Ok(mut cache) = app.datasets_cache.lock() {
             cache.insert(rel.to_string(), (size, mtime, info.clone()));
+            save_dataset_info_cache(&app.cfg.runs_dir, &cache_to_entries(&cache));
         }
         info
     });
@@ -1812,6 +1887,11 @@ fn metric_records(run_dir: &Path) -> (Option<Value>, Option<Value>) {
         if line.trim().is_empty() {
             continue;
         }
+        // metrics.jsonl is append-only and mostly per-second progress lines;
+        // skip parsing those: only these two records are ever needed here.
+        if !line.contains("producer_summary") && !line.contains("analysis") {
+            continue;
+        }
         if let Ok(v) = serde_json::from_str::<Value>(&line) {
             match v.get("record").and_then(Value::as_str) {
                 Some("producer_summary") => summary = Some(v),
@@ -1949,7 +2029,20 @@ fn list_runs(app: &Arc<App>) -> Vec<RunRow> {
         if !is_safe_run_id(id) {
             continue;
         }
+        let fp = run_fingerprint(&p);
+        let cached = app
+            .run_row_cache
+            .lock()
+            .ok()
+            .and_then(|c| c.get(id).filter(|(f, _)| *f == fp).map(|(_, r)| r.clone()));
+        if let Some(row) = cached {
+            out.push(row);
+            continue;
+        }
         if let Some(row) = read_run_row(&p, id) {
+            if let Ok(mut c) = app.run_row_cache.lock() {
+                c.insert(id.to_string(), (fp, row.clone()));
+            }
             out.push(row);
         }
     }
