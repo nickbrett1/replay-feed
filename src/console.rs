@@ -2274,7 +2274,8 @@ fn page_runs(app: &Arc<App>, query: &BTreeMap<String, String>) -> Response {
                             fmt_lag_ms(ns)
                         );
                         if let Some(f) = parse_speed_factor(&r.speed).filter(|f| *f > 1.0) {
-                            let data_time = fmt_duration_words((ns.unsigned_abs() as f64 * f) as u64);
+                            let data_time =
+                                fmt_duration_words((ns.unsigned_abs() as f64 * f) as u64);
                             tip.push_str(&format!(
                                 "; at {} that tail is ≈ {} of data time",
                                 fmt_speed_factor(f),
@@ -2413,7 +2414,8 @@ fn page_runs(app: &Arc<App>, query: &BTreeMap<String, String>) -> Response {
         render_group("", &unknown, &mut groups_html);
     }
     if groups_html.is_empty() {
-        groups_html = "<p class=\"muted\">No runs yet. Pick a dataset and press Run.</p>".to_string();
+        groups_html =
+            "<p class=\"muted\">No runs yet. Pick a dataset and press Run.</p>".to_string();
     }
     let version = rows_version(&groups_html, all.len());
     let any_live = all
