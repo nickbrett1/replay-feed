@@ -595,6 +595,10 @@ nav a.active,nav a:hover{background:#12395f;color:#fff}
 main{max-width:1180px;margin:0 auto;padding:22px 18px 48px}
 h1{font-size:1.45rem;margin:0 0 14px;overflow-wrap:anywhere}
 h2{font-size:1.05rem;margin:26px 0 10px;color:#9fc4e0;text-transform:uppercase;letter-spacing:.06em}
+.dataset-group{margin:0 0 26px}
+h2.dataset-head{display:flex;align-items:baseline;flex-wrap:wrap;gap:8px;font-size:1rem;text-transform:none;letter-spacing:0;color:#dbe7f3;margin:0 0 8px}
+h2.dataset-head .mono{overflow-wrap:anywhere}
+.group-count{font-size:.8rem;font-weight:400;text-transform:none;letter-spacing:0}
 a{color:#58c7f2}
 table{width:100%;border-collapse:collapse;background:#0d2238;border:1px solid #1c3f63;border-radius:10px;overflow:hidden}
 th,td{padding:9px 10px;text-align:left;border-bottom:1px solid #16324f;vertical-align:top}
@@ -973,6 +977,10 @@ fn page_datasets(app: &Arc<App>) -> Response {
     let runs = list_runs(app);
     let mut rows = String::new();
     for d in &datasets {
+        let runs_link = format!(
+            "<a href=\"/runs?file={}\">runs</a>",
+            url_encode(&format!("/datasets/{}", d.rel))
+        );
         let last_run = runs
             .iter()
             .find(|r| {
@@ -983,13 +991,13 @@ fn page_datasets(app: &Arc<App>) -> Response {
             })
             .map(|r| {
                 format!(
-                    "<a href=\"/runs/{}\">{}</a> <span class=\"muted\">{}</span>",
+                    "<a href=\"/runs/{}\">{}</a> <span class=\"muted\">{}</span> · {runs_link}",
                     esc(&r.id),
                     esc(&r.id),
                     esc(&r.status)
                 )
             })
-            .unwrap_or_else(|| "<span class=\"muted\">none</span>".to_string());
+            .unwrap_or_else(|| format!("<span class=\"muted\">none</span> · {runs_link}"));
         let dataset_cell = if d.valid {
             format!(
                 "{}<div class=\"muted mono\">{}</div>{}",
@@ -2088,10 +2096,10 @@ const RUNS_JS: &str = r#"<script>
 (function () {
   var POLL_MS = 2000;
   var IDLE_POLL_MS = 10000;
-  var tbody = document.getElementById('runs-body');
-  if (!tbody) return;
+  var groups = document.getElementById('runs-groups');
+  if (!groups) return;
   var busy = false;
-  var live = tbody.getAttribute('data-live') === 'true';
+  var live = groups.getAttribute('data-live') === 'true';
   var timer = null;
   var fragmentUrl = window.location.pathname + window.location.search +
     (window.location.search ? '&' : '?') + 'fragment=1';
@@ -2107,14 +2115,14 @@ const RUNS_JS: &str = r#"<script>
       .then(function (r) { if (!r.ok) throw new Error(r.status); return r.json(); })
       .then(function (d) {
         var ver = String(d.version);
-        if (ver !== tbody.getAttribute('data-version') && typeof d.rows === 'string') {
-          tbody.innerHTML = d.rows;
-          tbody.setAttribute('data-version', ver);
-          if (window.replayLocalizeTimes) window.replayLocalizeTimes(tbody);
+        if (ver !== groups.getAttribute('data-version') && typeof d.groups === 'string') {
+          groups.innerHTML = d.groups;
+          groups.setAttribute('data-version', ver);
+          if (window.replayLocalizeTimes) window.replayLocalizeTimes(groups);
         }
         if (typeof d.live === 'boolean') {
           live = d.live;
-          tbody.setAttribute('data-live', String(live));
+          groups.setAttribute('data-live', String(live));
         }
       })
       .catch(function () {})
@@ -2138,7 +2146,11 @@ fn rows_version(rows: &str, count: usize) -> String {
 fn page_runs(app: &Arc<App>, query: &BTreeMap<String, String>) -> Response {
     let filter = query.get("file").map(|s| s.trim().to_string());
     let all = list_runs(app);
-    let mut rows = String::new();
+    // Group runs by the dataset file they replayed. Metrics (lag, drift,
+    // transport) are only comparable within one dataset, so the list is
+    // organized per dataset rather than as one flat, cross-dataset table.
+    let mut by_dataset: BTreeMap<String, Vec<&RunRow>> = BTreeMap::new();
+    let mut unknown: Vec<&RunRow> = Vec::new();
     for r in &all {
         if let Some(f) = &filter {
             let matches = r
@@ -2150,142 +2162,167 @@ fn page_runs(app: &Arc<App>, query: &BTreeMap<String, String>) -> Response {
                 continue;
             }
         }
-        let file_cell = r
-            .params_file
-            .as_deref()
-            .map(|f| {
-                format!(
-                    "{} <a href=\"/runs?file={}\" title=\"runs of this file\">⧉</a>",
-                    esc(f),
-                    url_encode(f)
-                )
-            })
-            .unwrap_or_else(|| "—".to_string());
-        let lag = if r.unpaced {
-            "— (unpaced)".to_string()
-        } else {
-            match r.lag_p99_ns {
-                Some(ns) => {
-                    let mut tip = format!(
-                        "99% of records were offered within {} of their scheduled target (offer time − target); the slowest 1% were later",
-                        fmt_lag_ms(ns)
-                    );
-                    if let Some(f) = parse_speed_factor(&r.speed).filter(|f| *f > 1.0) {
-                        let data_time = fmt_duration_words((ns.unsigned_abs() as f64 * f) as u64);
-                        tip.push_str(&format!(
-                            "; at {} that tail is ≈ {} of data time",
-                            fmt_speed_factor(f),
-                            data_time
-                        ));
-                        // Visible without hover so phones can see the
-                        // data-time equivalent too.
+        match &r.params_file {
+            Some(file) => by_dataset.entry(file.clone()).or_default().push(r),
+            None => unknown.push(r),
+        }
+    }
+    let mut groups_html = String::new();
+    let render_group = |file: &str, runs: &[&RunRow], groups_html: &mut String| {
+        let mut rows = String::new();
+        for r in runs {
+            let lag = if r.unpaced {
+                "— (unpaced)".to_string()
+            } else {
+                match r.lag_p99_ns {
+                    Some(ns) => {
+                        let mut tip = format!(
+                            "99% of records were offered within {} of their scheduled target (offer time − target); the slowest 1% were later",
+                            fmt_lag_ms(ns)
+                        );
+                        if let Some(f) = parse_speed_factor(&r.speed).filter(|f| *f > 1.0) {
+                            let data_time = fmt_duration_words((ns.unsigned_abs() as f64 * f) as u64);
+                            tip.push_str(&format!(
+                                "; at {} that tail is ≈ {} of data time",
+                                fmt_speed_factor(f),
+                                data_time
+                            ));
+                            // Visible without hover so phones can see the
+                            // data-time equivalent too.
+                            format!(
+                                "<span title=\"{}\">{}</span><br><span class=\"muted\">≈ {} data</span>",
+                                esc(&tip),
+                                esc(&fmt_lag_ms(ns)),
+                                esc(&data_time)
+                            )
+                        } else {
+                            format!(
+                                "<span title=\"{}\">{}</span>",
+                                esc(&tip),
+                                esc(&fmt_lag_ms(ns))
+                            )
+                        }
+                    }
+                    None => "—".to_string(),
+                }
+            };
+            let transport = match r.transport_p50_ns {
+                Some(ns) => format!(
+                    "<span title=\"Transport p50 = time from producer offer() returning to the consumer reading the message over Aeron IPC (shared memory). Excludes target scheduling wait and consumer processing.\">{}</span>",
+                    esc(&fmt_us(ns))
+                ),
+                None => "—".to_string(),
+            };
+            let speed = if r.unpaced {
+                match (r.realtime_multiple, r.data_span_ns, r.elapsed_ns) {
+                    (Some(m), Some(span), Some(elapsed)) => format!(
+                        "unpaced: {} of data in {} ({} realtime)",
+                        fmt_duration_words(span),
+                        fmt_duration_words(elapsed),
+                        fmt_realtime_multiple(m)
+                    ),
+                    (Some(m), _, _) => format!("unpaced ({} realtime)", fmt_realtime_multiple(m)),
+                    _ => "inf".to_string(),
+                }
+            } else {
+                r.speed.clone()
+            };
+            let when = if r.started_unix_ms > 0 {
+                time_tag(r.started_unix_ms)
+            } else {
+                "—".to_string()
+            };
+            let drift = if r.unpaced {
+                "n/a (unpaced)".to_string()
+            } else {
+                match (r.drift_ns, r.drift_fail) {
+                    (Some(d), Some(fail)) if fail => {
+                        format!("{:.3} ms ⚠", d as f64 / 1_000_000.0)
+                    }
+                    (Some(d), Some(_)) if drift_is_negligible(d) => {
+                        let max_ms = r.max_drift_ns.unwrap_or(100_000_000) as f64 / 1_000_000.0;
                         format!(
-                            "<span title=\"{}\">{}</span><br><span class=\"muted\">≈ {} data</span>",
-                            esc(&tip),
-                            esc(&fmt_lag_ms(ns)),
-                            esc(&data_time)
-                        )
-                    } else {
-                        format!(
-                            "<span title=\"{}\">{}</span>",
-                            esc(&tip),
-                            esc(&fmt_lag_ms(ns))
+                            "<span title=\"change in lag from first to last paced record; magnitude ≤ 1 ms is negligible (fail threshold {} ms)\">{:.3} ms</span> <span class=\"badge complete\">negligible</span>",
+                            max_ms,
+                            d as f64 / 1_000_000.0
                         )
                     }
+                    (Some(d), Some(_)) => format!("{:.3} ms", d as f64 / 1_000_000.0),
+                    _ => "—".to_string(),
                 }
-                None => "—".to_string(),
-            }
-        };
-        let transport = match r.transport_p50_ns {
-            Some(ns) => format!(
-                "<span title=\"Transport p50 = time from producer offer() returning to the consumer reading the message over Aeron IPC (shared memory). Excludes target scheduling wait and consumer processing.\">{}</span>",
-                esc(&fmt_us(ns))
-            ),
-            None => "—".to_string(),
-        };
-        let speed = if r.unpaced {
-            match (r.realtime_multiple, r.data_span_ns, r.elapsed_ns) {
-                (Some(m), Some(span), Some(elapsed)) => format!(
-                    "unpaced: {} of data in {} ({} realtime)",
-                    fmt_duration_words(span),
-                    fmt_duration_words(elapsed),
-                    fmt_realtime_multiple(m)
-                ),
-                (Some(m), _, _) => format!("unpaced ({} realtime)", fmt_realtime_multiple(m)),
-                _ => "inf".to_string(),
-            }
-        } else {
-            r.speed.clone()
-        };
-        let when = if r.started_unix_ms > 0 {
-            time_tag(r.started_unix_ms)
-        } else {
-            "—".to_string()
-        };
-        let drift = if r.unpaced {
-            "n/a (unpaced)".to_string()
-        } else {
-            match (r.drift_ns, r.drift_fail) {
-                (Some(d), Some(fail)) if fail => {
-                    format!("{:.3} ms ⚠", d as f64 / 1_000_000.0)
+            };
+            let duration = match (r.started_unix_ms, r.ended_unix_ms) {
+                (s, Some(e)) if e >= s => {
+                    let ns = (e - s) * 1_000_000;
+                    if ns < 1_000_000_000 {
+                        format!("{:.1} ms", ns as f64 / 1_000_000.0)
+                    } else {
+                        format!("{:.2} s", ns as f64 / 1_000_000_000.0)
+                    }
                 }
-                (Some(d), Some(_)) if drift_is_negligible(d) => {
-                    let max_ms = r.max_drift_ns.unwrap_or(100_000_000) as f64 / 1_000_000.0;
-                    format!(
-                        "<span title=\"change in lag from first to last paced record; magnitude ≤ 1 ms is negligible (fail threshold {} ms)\">{:.3} ms</span> <span class=\"badge complete\">negligible</span>",
-                        max_ms,
-                        d as f64 / 1_000_000.0
-                    )
-                }
-                (Some(d), Some(_)) => format!("{:.3} ms", d as f64 / 1_000_000.0),
                 _ => "—".to_string(),
-            }
+            };
+            let status_extra = r
+                .error
+                .as_deref()
+                .or(r.reason.as_deref())
+                .map(|s| format!(" <span class=\"muted\">{}</span>", esc(s)))
+                .unwrap_or_default();
+            rows.push_str(&format!(
+                "<tr><td data-label=\"When\" class=\"mono\">{when}</td>\
+                 <td data-label=\"Run\" class=\"mono\"><a href=\"/runs/{id}\">{id}</a></td>\
+                 <td data-label=\"Speed\">{speed}</td>\
+                 <td data-label=\"Records\">{records}</td>\
+                 <td data-label=\"Status\"><span class=\"badge {status}\">{status}</span>{status_extra}</td>\
+                 <td data-label=\"Drift\" class=\"mono\">{drift}</td><td data-label=\"Lag p99\" class=\"mono\">{lag}</td>\
+                 <td data-label=\"Transport p50\" class=\"mono\">{transport}</td>\
+                 <td data-label=\"Duration\" class=\"mono\">{duration}</td></tr>",
+                when = when,
+                id = esc(&r.id),
+                speed = esc(&speed),
+                records = r
+                    .records
+                    .map(|n| n.to_string())
+                    .unwrap_or_else(|| "—".to_string()),
+                status = esc(&r.status),
+                drift = drift,
+                lag = lag,
+                transport = transport,
+                duration = duration,
+            ));
+        }
+        let head = if file.is_empty() {
+            "<span class=\"mono\">unknown dataset</span>".to_string()
+        } else {
+            format!(
+                "<span class=\"mono\">{}</span> <a href=\"/runs?file={}\" title=\"only runs of this file\">⧉</a>",
+                esc(file),
+                url_encode(file)
+            )
         };
-        let duration = match (r.started_unix_ms, r.ended_unix_ms) {
-            (s, Some(e)) if e >= s => {
-                let ns = (e - s) * 1_000_000;
-                if ns < 1_000_000_000 {
-                    format!("{:.1} ms", ns as f64 / 1_000_000.0)
-                } else {
-                    format!("{:.2} s", ns as f64 / 1_000_000_000.0)
-                }
-            }
-            _ => "—".to_string(),
-        };
-        let status_extra = r
-            .error
-            .as_deref()
-            .or(r.reason.as_deref())
-            .map(|s| format!(" <span class=\"muted\">{}</span>", esc(s)))
-            .unwrap_or_default();
-        rows.push_str(&format!(
-            "<tr><td data-label=\"When\" class=\"mono\">{when}</td>\
-             <td data-label=\"Run\" class=\"mono\"><a href=\"/runs/{id}\">{id}</a></td>\
-             <td data-label=\"File\" class=\"mono\">{file_cell}</td><td data-label=\"Speed\">{speed}</td>\
-             <td data-label=\"Records\">{records}</td>\
-             <td data-label=\"Status\"><span class=\"badge {status}\">{status}</span>{status_extra}</td>\
-             <td data-label=\"Drift\" class=\"mono\">{drift}</td><td data-label=\"Lag p99\" class=\"mono\">{lag}</td>\
-             <td data-label=\"Transport p50\" class=\"mono\">{transport}</td>\
-             <td data-label=\"Duration\" class=\"mono\">{duration}</td></tr>",
-            when = when,
-            id = esc(&r.id),
-            file_cell = file_cell,
-            speed = esc(&speed),
-            records = r
-                .records
-                .map(|n| n.to_string())
-                .unwrap_or_else(|| "—".to_string()),
-            status = esc(&r.status),
-            drift = drift,
-            lag = lag,
-            transport = transport,
-            duration = duration,
+        groups_html.push_str(&format!(
+            "<section class=\"dataset-group\" data-dataset=\"{dataset_attr}\">\
+             <h2 class=\"dataset-head\">{head} <span class=\"muted group-count\">{n} run(s)</span></h2>\
+             <div class=\"wrap\"><table class=\"responsive\"><thead><tr>\
+             <th>When (local)</th><th>Run</th><th>Speed</th><th>Records</th>\
+             <th>Status</th><th>Drift</th><th title=\"Lag = offer time − scheduled target time. P99 = 99% of records were offered within this delay of target; the slowest 1% were later.\">Lag p99</th><th>Transport p50</th><th>Duration</th>\
+             </tr></thead><tbody>{rows}</tbody></table></div></section>",
+            dataset_attr = esc(file),
+            head = head,
+            n = runs.len(),
+            rows = rows,
         ));
+    };
+    for (file, runs) in &by_dataset {
+        render_group(file, runs, &mut groups_html);
     }
-    if rows.is_empty() {
-        rows = "<tr><td colspan=\"10\" class=\"muted\">No runs yet. Pick a dataset and press Run.</td></tr>".to_string();
+    if !unknown.is_empty() {
+        render_group("", &unknown, &mut groups_html);
     }
-    let version = rows_version(&rows, all.len());
+    if groups_html.is_empty() {
+        groups_html = "<p class=\"muted\">No runs yet. Pick a dataset and press Run.</p>".to_string();
+    }
+    let version = rows_version(&groups_html, all.len());
     let any_live = all
         .iter()
         .any(|r| r.status == "running" || r.status == "starting");
@@ -2296,7 +2333,7 @@ fn page_runs(app: &Arc<App>, query: &BTreeMap<String, String>) -> Response {
                 "version": version,
                 "count": format!("{} run(s)", all.len()),
                 "live": any_live,
-                "rows": rows,
+                "groups": groups_html,
             }),
         );
     }
@@ -2311,11 +2348,10 @@ fn page_runs(app: &Arc<App>, query: &BTreeMap<String, String>) -> Response {
         .unwrap_or_default();
     let body = format!(
         "<h1>Runs {filter_note}</h1>\
-         <div class=\"wrap\"><table class=\"responsive\"><thead><tr><th>When (local)</th><th>Run</th><th>File</th><th>Speed</th><th>Records</th>\
-         <th>Status</th><th>Drift</th><th title=\"Lag = offer time − scheduled target time. P99 = 99% of records were offered within this delay of target; the slowest 1% were later.\">Lag p99</th><th>Transport p50</th><th>Duration</th></tr></thead>\
-         <tbody id=\"runs-body\" data-version=\"{version}\" data-live=\"{any_live}\">{rows}</tbody></table></div>{runs_js}",
+         <div id=\"runs-groups\" data-version=\"{version}\" data-live=\"{any_live}\">{groups_html}</div>{runs_js}",
         version = version,
         any_live = any_live,
+        groups_html = groups_html,
         runs_js = RUNS_JS,
     );
     Response::html(200, page("Runs", "runs", &body))
