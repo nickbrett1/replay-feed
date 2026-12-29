@@ -1256,7 +1256,6 @@ fn page_dataset_detail(app: &Arc<App>, rel: &str) -> Response {
             .join(", ");
         format!(
             "<details class=\"symbols-details\"><summary class=\"muted\">Symbols: <span class=\"mono\">{preview}</span> … <strong>{} symbols</strong> (show all)</summary><p class=\"muted mono symbols-list\">{}</p></details>",
-            esc(&preview),
             d.symbols.len(),
             esc(&d.symbols.join(", "))
         )
