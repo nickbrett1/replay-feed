@@ -666,6 +666,9 @@ h2{font-size:1.05rem;margin:26px 0 10px;color:#9fc4e0;text-transform:uppercase;l
 .dataset-facts .badge{background:#12395f;color:#bfe4ff}
 .dataset-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .dataset-actions .btn{margin-top:0;padding:5px 10px;font-size:.85rem;min-height:36px}
+.symbols-details{margin:8px 0 14px}
+.symbols-details summary{cursor:pointer;overflow-wrap:anywhere}
+.symbols-list{margin:8px 0;line-height:1.6;max-height:40vh;overflow:auto;overflow-wrap:anywhere}
 .group-count{font-size:.8rem;color:#7d9ab5}
 a{color:#58c7f2}
 table{width:100%;border-collapse:collapse;background:#0d2238;border:1px solid #1c3f63;border-radius:10px;overflow:hidden}
@@ -1236,9 +1239,25 @@ fn page_dataset_detail(app: &Arc<App>, rel: &str) -> Response {
     };
     let symbols_detail = if d.symbols.is_empty() {
         String::new()
-    } else {
+    } else if d.symbols.len() <= 12 {
         format!(
             "<p class=\"muted mono symbols-list\">{}</p>",
+            esc(&d.symbols.join(", "))
+        )
+    } else {
+        // Large universes (e.g. MEMX) have thousands of symbols; collapse them
+        // so the run history stays reachable without scrolling through them.
+        let preview = d
+            .symbols
+            .iter()
+            .take(8)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "<details class=\"symbols-details\"><summary class=\"muted\">Symbols: <span class=\"mono\">{preview}</span> … <strong>{} symbols</strong> (show all)</summary><p class=\"muted mono symbols-list\">{}</p></details>",
+            esc(&preview),
+            d.symbols.len(),
             esc(&d.symbols.join(", "))
         )
     };
