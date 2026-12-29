@@ -522,6 +522,10 @@ fn route(app: &Arc<App>, req: &Request) -> Response {
             }
         }
         ("GET", "/datasets") => page_datasets(app),
+        ("GET", p) if p.starts_with("/datasets/") => {
+            let rel = url_decode(&p["/datasets/".len()..]);
+            page_dataset_detail(app, &rel)
+        }
         ("GET", "/new") => page_new(app, &req.query),
         ("POST", "/runs") => match start_run(app, &req.form) {
             Ok(run_id) => Response::redirect(&format!("/runs/{run_id}")),
@@ -651,10 +655,18 @@ nav a.active,nav a:hover{background:#12395f;color:#fff}
 main{max-width:1180px;margin:0 auto;padding:22px 18px 48px}
 h1{font-size:1.45rem;margin:0 0 14px;overflow-wrap:anywhere}
 h2{font-size:1.05rem;margin:26px 0 10px;color:#9fc4e0;text-transform:uppercase;letter-spacing:.06em}
-.dataset-group{margin:0 0 26px}
-h2.dataset-head{display:flex;align-items:baseline;flex-wrap:wrap;gap:8px;font-size:1rem;text-transform:none;letter-spacing:0;color:#dbe7f3;margin:0 0 8px}
-h2.dataset-head .mono{overflow-wrap:anywhere}
-.group-count{font-size:.8rem;font-weight:400;text-transform:none;letter-spacing:0}
+.dataset-group{margin:0 0 28px}
+.dataset-group-head{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;flex-wrap:wrap;margin:0 0 8px}
+.dataset-title{min-width:0}
+.dataset-title h2{margin:0;font-size:1.05rem;text-transform:none;letter-spacing:0;color:#fff;overflow-wrap:anywhere}
+.dataset-title h2 a{text-decoration:none;color:#dbe7f3}
+.dataset-title h2 a:hover{text-decoration:underline;color:#fff}
+.dataset-path{font-size:.78rem;margin-top:2px}
+.dataset-facts{display:flex;flex-wrap:wrap;gap:4px 10px;font-size:.8rem;color:#8fb3cf;margin-top:4px}
+.dataset-facts .badge{background:#12395f;color:#bfe4ff}
+.dataset-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.dataset-actions .btn{margin-top:0;padding:5px 10px;font-size:.85rem;min-height:36px}
+.group-count{font-size:.8rem;color:#7d9ab5}
 a{color:#58c7f2}
 table{width:100%;border-collapse:collapse;background:#0d2238;border:1px solid #1c3f63;border-radius:10px;overflow:hidden}
 th,td{padding:9px 10px;text-align:left;border-bottom:1px solid #16324f;vertical-align:top}
@@ -1052,18 +1064,19 @@ fn page_datasets(app: &Arc<App>) -> Response {
     let runs = list_runs(app);
     let mut rows = String::new();
     for d in &datasets {
-        let runs_link = format!(
-            "<a href=\"/runs?file={}\">runs</a>",
-            url_encode(&format!("/datasets/{}", d.rel))
-        );
-        let last_run = runs
+        let href = dataset_href(&d.rel);
+        let ds_runs: Vec<&RunRow> = runs
             .iter()
-            .find(|r| {
+            .filter(|r| {
                 r.params_file
                     .as_deref()
-                    .map(|f| f.trim_start_matches("/datasets/").trim_start_matches('/') == d.rel)
+                    .map(|f| rel_from_params_file(f) == d.rel)
                     .unwrap_or(false)
             })
+            .collect();
+        let runs_link = format!("<a href=\"{href}\">{} run(s)</a>", ds_runs.len());
+        let last_run = ds_runs
+            .first()
             .map(|r| {
                 format!(
                     "<a href=\"/runs/{}\">{}</a> <span class=\"muted\">{}</span> · {runs_link}",
@@ -1075,7 +1088,7 @@ fn page_datasets(app: &Arc<App>) -> Response {
             .unwrap_or_else(|| format!("<span class=\"muted\">none</span> · {runs_link}"));
         let dataset_cell = if d.valid {
             format!(
-                "{}<div class=\"muted mono\">{}</div>{}",
+                "<a href=\"{href}\"><strong>{}</strong></a><div class=\"muted mono\">{}</div>{}",
                 esc(&d.dataset),
                 esc(&d.schema),
                 if d.date_mismatch {
@@ -1128,7 +1141,8 @@ fn page_datasets(app: &Arc<App>) -> Response {
         };
         let action = if d.valid {
             format!(
-                "<a class=\"btn\" href=\"/new?file={}\">Run…</a>",
+                "<a class=\"btn\" href=\"{href}\">Runs</a> \
+                 <a class=\"btn\" href=\"/new?file={}\">Run…</a>",
                 url_encode(&d.rel)
             )
         } else {
@@ -1159,6 +1173,125 @@ fn page_datasets(app: &Arc<App>) -> Response {
         datasets.len()
     );
     Response::html(200, page("Datasets", "datasets", &body))
+}
+
+fn card(label: &str, value: &str, sub: &str) -> String {
+    let sub_html = if sub.is_empty() {
+        String::new()
+    } else {
+        format!("<div class=\"s\">{}</div>", esc(sub))
+    };
+    format!(
+        "<div class=\"card\"><div class=\"k\">{}</div><div class=\"v\">{}</div>{}</div>",
+        esc(label),
+        value,
+        sub_html
+    )
+}
+
+fn page_dataset_detail(app: &Arc<App>, rel: &str) -> Response {
+    let datasets = list_datasets(app);
+    let Some(d) = datasets.iter().find(|d| d.rel == rel) else {
+        return not_found();
+    };
+    let all_runs = list_runs(app);
+    let runs: Vec<&RunRow> = all_runs
+        .iter()
+        .filter(|r| {
+            r.params_file
+                .as_deref()
+                .map(|f| rel_from_params_file(f) == d.rel)
+                .unwrap_or(false)
+        })
+        .collect();
+    let new_href = format!("/new?file={}", url_encode(&d.rel));
+    let date_sub = match (&d.file_date, &d.header_date) {
+        (Some(f), Some(h)) if f != h => format!("header {h}"),
+        _ => String::new(),
+    };
+    let date_val = d
+        .file_date
+        .as_deref()
+        .or(d.header_date.as_deref())
+        .unwrap_or("—");
+    let records_val = d
+        .records
+        .map(|n| n.to_string())
+        .unwrap_or_else(|| "?".to_string());
+    let records_sub = if d.records.is_none() {
+        "large file; count not decoded"
+    } else {
+        ""
+    };
+    let span_sub = match (d.data_start_ns, d.data_end_ns) {
+        (Some(s), Some(e)) if (s, Some(e)) != (d.start_ns, d.end_ns) => {
+            format!("actual data {} → {}", fmt_utc_ns(s), fmt_utc_ns(e))
+        }
+        _ => String::new(),
+    };
+    let symbols_val = if d.symbols.is_empty() {
+        "—".to_string()
+    } else {
+        format!("{} symbols", d.symbols.len())
+    };
+    let symbols_detail = if d.symbols.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "<p class=\"muted mono symbols-list\">{}</p>",
+            esc(&d.symbols.join(", "))
+        )
+    };
+    let cards = format!(
+        "<div class=\"cards\">{}{}{}{}{}{}</div>",
+        card(
+            "Dataset",
+            &format!("<strong>{}</strong>", esc(&d.dataset)),
+            &d.schema
+        ),
+        card("Date", &esc(date_val), &date_sub),
+        card("Records", &records_val, records_sub),
+        card(
+            "ts_event span (UTC)",
+            &esc(&format!(
+                "{} → {}",
+                fmt_utc_ns(d.start_ns),
+                d.end_ns.map(fmt_utc_ns).unwrap_or_else(|| "?".to_string())
+            )),
+            &span_sub
+        ),
+        card("Size", &human_size(d.size), ""),
+        card("Symbols", &esc(&symbols_val), ""),
+    );
+    let runs_section = if runs.is_empty() {
+        "<p class=\"muted\">No runs of this dataset yet.</p>".to_string()
+    } else {
+        format!(
+            "<div class=\"wrap\"><table class=\"responsive\">{RUN_TABLE_HEAD}<tbody>{}</tbody></table></div>",
+            render_run_rows(&runs)
+        )
+    };
+    let body = format!(
+        "<p class=\"muted\"><a href=\"/datasets\">← Datasets</a></p>\
+         <h1>{dataset}</h1>\
+         <p class=\"muted mono\">{path}</p>\
+         {cards}{symbols_detail}\
+         <div class=\"dataset-actions detail-actions\">\
+         <a class=\"btn\" href=\"{new_href}\">Run…</a>\
+         <a class=\"btn\" href=\"/runs?file={file_enc}\">Filter on Runs tab</a>\
+         <a class=\"btn\" href=\"/runs\">All runs</a></div>\
+         <h2>Runs of this dataset ({n})</h2>\
+         {runs_section}",
+        dataset = esc(&d.dataset),
+        path = esc(&d.rel),
+        cards = cards,
+        symbols_detail = symbols_detail,
+        new_href = new_href,
+        file_enc = url_encode(&format!("/datasets/{}", d.rel)),
+        n = runs.len(),
+        runs_section = runs_section,
+    );
+    Response::html(200, page(&d.dataset, "datasets", &body))
 }
 
 fn human_size(n: u64) -> String {
@@ -2236,9 +2369,232 @@ fn rows_version(rows: &str, count: usize) -> String {
     format!("{:x}", h.finish())
 }
 
+/// The dataset path that a run replayed, reduced to a path relative to
+/// `<datasets-root>` so it can be matched against `DatasetInfo::rel`.
+fn rel_from_params_file(file: &str) -> &str {
+    file.trim_start_matches("/datasets/")
+        .trim_start_matches('/')
+}
+
+fn dataset_href(rel: &str) -> String {
+    format!("/datasets/{}", url_encode(rel))
+}
+
+fn render_run_rows(runs: &[&RunRow]) -> String {
+    let mut rows = String::new();
+    for r in runs {
+        let lag = if r.unpaced {
+            "— (unpaced)".to_string()
+        } else {
+            match r.lag_p99_ns {
+                Some(ns) => {
+                    let mut tip = format!(
+                        "99% of records were offered within {} of their scheduled target (offer time − target); the slowest 1% were later",
+                        fmt_lag_ms(ns)
+                    );
+                    if let Some(f) = parse_speed_factor(&r.speed).filter(|f| *f > 1.0) {
+                        let data_time = fmt_duration_words((ns.unsigned_abs() as f64 * f) as u64);
+                        tip.push_str(&format!(
+                            "; at {} that tail is ≈ {} of data time",
+                            fmt_speed_factor(f),
+                            data_time
+                        ));
+                        // Visible without hover so phones can see the
+                        // data-time equivalent too.
+                        format!(
+                            "<span title=\"{}\">{}</span><br><span class=\"muted\">≈ {} data</span>",
+                            esc(&tip),
+                            esc(&fmt_lag_ms(ns)),
+                            esc(&data_time)
+                        )
+                    } else {
+                        format!(
+                            "<span title=\"{}\">{}</span>",
+                            esc(&tip),
+                            esc(&fmt_lag_ms(ns))
+                        )
+                    }
+                }
+                None => "—".to_string(),
+            }
+        };
+        let transport = match r.transport_p50_ns {
+            Some(ns) => format!(
+                "<span title=\"Transport p50 = time from producer offer() returning to the consumer reading the message over Aeron IPC (shared memory). Excludes target scheduling wait and consumer processing.\">{}</span>",
+                esc(&fmt_us(ns))
+            ),
+            None => "—".to_string(),
+        };
+        let speed = if r.unpaced {
+            match (r.realtime_multiple, r.data_span_ns, r.elapsed_ns) {
+                (Some(m), Some(span), Some(elapsed)) => format!(
+                    "unpaced: {} of data in {} ({} realtime)",
+                    fmt_duration_words(span),
+                    fmt_duration_words(elapsed),
+                    fmt_realtime_multiple(m)
+                ),
+                (Some(m), _, _) => format!("unpaced ({} realtime)", fmt_realtime_multiple(m)),
+                _ => "inf".to_string(),
+            }
+        } else {
+            r.speed.clone()
+        };
+        let when = if r.started_unix_ms > 0 {
+            time_tag(r.started_unix_ms)
+        } else {
+            "—".to_string()
+        };
+        let drift = if r.unpaced {
+            "n/a (unpaced)".to_string()
+        } else {
+            match (r.drift_ns, r.drift_fail) {
+                (Some(d), Some(fail)) if fail => {
+                    format!("{:.3} ms ⚠", d as f64 / 1_000_000.0)
+                }
+                (Some(d), Some(_)) if drift_is_negligible(d) => {
+                    let max_ms = r.max_drift_ns.unwrap_or(100_000_000) as f64 / 1_000_000.0;
+                    format!(
+                        "<span title=\"change in lag from first to last paced record; magnitude ≤ 1 ms is negligible (fail threshold {} ms)\">{:.3} ms</span> <span class=\"badge complete\">negligible</span>",
+                        max_ms,
+                        d as f64 / 1_000_000.0
+                    )
+                }
+                (Some(d), Some(_)) => format!("{:.3} ms", d as f64 / 1_000_000.0),
+                _ => "—".to_string(),
+            }
+        };
+        let duration = match (r.started_unix_ms, r.ended_unix_ms) {
+            (s, Some(e)) if e >= s => {
+                let ns = (e - s) * 1_000_000;
+                if ns < 1_000_000_000 {
+                    format!("{:.1} ms", ns as f64 / 1_000_000.0)
+                } else {
+                    format!("{:.2} s", ns as f64 / 1_000_000_000.0)
+                }
+            }
+            _ => "—".to_string(),
+        };
+        let status_extra = r
+            .error
+            .as_deref()
+            .or(r.reason.as_deref())
+            .map(|s| format!(" <span class=\"muted\">{}</span>", esc(s)))
+            .unwrap_or_default();
+        rows.push_str(&format!(
+            "<tr><td data-label=\"When\" class=\"mono\">{when}</td>\
+             <td data-label=\"Run\" class=\"mono\"><a href=\"/runs/{id}\">{id}</a></td>\
+             <td data-label=\"Speed\">{speed}</td>\
+             <td data-label=\"Records\">{records}</td>\
+             <td data-label=\"Status\"><span class=\"badge {status}\">{status}</span>{status_extra}</td>\
+             <td data-label=\"Drift\" class=\"mono\">{drift}</td><td data-label=\"Lag p99\" class=\"mono\">{lag}</td>\
+             <td data-label=\"Transport p50\" class=\"mono\">{transport}</td>\
+             <td data-label=\"Duration\" class=\"mono\">{duration}</td></tr>",
+            when = when,
+            id = esc(&r.id),
+            speed = esc(&speed),
+            records = r
+                .records
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "—".to_string()),
+            status = esc(&r.status),
+            drift = drift,
+            lag = lag,
+            transport = transport,
+            duration = duration,
+        ));
+    }
+    rows
+}
+
+const RUN_TABLE_HEAD: &str = "<thead><tr>\
+<th>When (local)</th><th>Run</th><th>Speed</th><th>Records</th>\
+<th>Status</th><th>Drift</th><th title=\"Lag = offer time − scheduled target time. P99 = 99% of records were offered within this delay of target; the slowest 1% were later.\">Lag p99</th><th>Transport p50</th><th>Duration</th>\
+</tr></thead>";
+
+fn render_run_group(file: &str, runs: &[&RunRow], info: Option<&DatasetInfo>) -> String {
+    let rows = render_run_rows(runs);
+    let head = if file.is_empty() {
+        format!(
+            "<div class=\"dataset-group-head\"><div class=\"dataset-title\"><h2>unknown dataset</h2></div><div class=\"dataset-actions\"><span class=\"group-count\">{} run(s)</span></div></div>",
+            runs.len()
+        )
+    } else {
+        let rel = rel_from_params_file(file);
+        let href = dataset_href(rel);
+        let title = info
+            .map(|d| d.dataset.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| rel.to_string());
+        let mut facts: Vec<String> = Vec::new();
+        if let Some(d) = info {
+            if !d.schema.is_empty() && d.schema != "unknown" {
+                facts.push(format!("<span class=\"badge\">{}</span>", esc(&d.schema)));
+            }
+            if let Some(date) = d.file_date.as_ref().or(d.header_date.as_ref()) {
+                facts.push(format!("<span>{}</span>", esc(date)));
+            }
+            if !d.symbols.is_empty() {
+                let few: Vec<String> = d.symbols.iter().take(4).cloned().collect();
+                let more = if d.symbols.len() > few.len() {
+                    format!(" (+{})", d.symbols.len() - few.len())
+                } else {
+                    String::new()
+                };
+                facts.push(format!(
+                    "<span title=\"{}\">{}{}</span>",
+                    esc(&d.symbols.join(", ")),
+                    esc(&few.join(", ")),
+                    more
+                ));
+            }
+            if let Some(n) = d.records {
+                facts.push(format!("<span>{n} records</span>"));
+            }
+            facts.push(format!(
+                "<span>{} → {}</span>",
+                fmt_utc_ns(d.start_ns),
+                d.end_ns.map(fmt_utc_ns).unwrap_or_else(|| "?".to_string())
+            ));
+            facts.push(format!("<span>{}</span>", human_size(d.size)));
+        }
+        let facts_html = if facts.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "<div class=\"dataset-facts muted\">{}</div>",
+                facts.join("")
+            )
+        };
+        format!(
+            "<div class=\"dataset-group-head\"><div class=\"dataset-title\">\
+             <h2><a href=\"{href}\">{title}</a></h2>\
+             <div class=\"dataset-path muted mono\">{file}</div>{facts_html}\
+             </div><div class=\"dataset-actions\">\
+             <a class=\"btn\" href=\"{href}\">Dataset</a>\
+             <span class=\"group-count\">{} run(s)</span>\
+             <a href=\"/runs?file={enc}\" title=\"only runs of this file\">⧉</a>\
+             </div></div>",
+            runs.len(),
+            href = href,
+            title = esc(&title),
+            file = esc(file),
+            facts_html = facts_html,
+            enc = url_encode(file),
+        )
+    };
+    format!(
+        "<section class=\"dataset-group\" data-dataset=\"{dataset_attr}\">{head}\
+         <div class=\"wrap\"><table class=\"responsive\">{RUN_TABLE_HEAD}<tbody>{rows}</tbody></table></div></section>",
+        dataset_attr = esc(file),
+        head = head,
+        rows = rows,
+    )
+}
+
 fn page_runs(app: &Arc<App>, query: &BTreeMap<String, String>) -> Response {
     let filter = query.get("file").map(|s| s.trim().to_string());
     let all = list_runs(app);
+    let datasets = list_datasets(app);
     // Group runs by the dataset file they replayed. Metrics (lag, drift,
     // transport) are only comparable within one dataset, so the list is
     // organized per dataset rather than as one flat, cross-dataset table.
@@ -2261,157 +2617,13 @@ fn page_runs(app: &Arc<App>, query: &BTreeMap<String, String>) -> Response {
         }
     }
     let mut groups_html = String::new();
-    let render_group = |file: &str, runs: &[&RunRow], groups_html: &mut String| {
-        let mut rows = String::new();
-        for r in runs {
-            let lag = if r.unpaced {
-                "— (unpaced)".to_string()
-            } else {
-                match r.lag_p99_ns {
-                    Some(ns) => {
-                        let mut tip = format!(
-                            "99% of records were offered within {} of their scheduled target (offer time − target); the slowest 1% were later",
-                            fmt_lag_ms(ns)
-                        );
-                        if let Some(f) = parse_speed_factor(&r.speed).filter(|f| *f > 1.0) {
-                            let data_time =
-                                fmt_duration_words((ns.unsigned_abs() as f64 * f) as u64);
-                            tip.push_str(&format!(
-                                "; at {} that tail is ≈ {} of data time",
-                                fmt_speed_factor(f),
-                                data_time
-                            ));
-                            // Visible without hover so phones can see the
-                            // data-time equivalent too.
-                            format!(
-                                "<span title=\"{}\">{}</span><br><span class=\"muted\">≈ {} data</span>",
-                                esc(&tip),
-                                esc(&fmt_lag_ms(ns)),
-                                esc(&data_time)
-                            )
-                        } else {
-                            format!(
-                                "<span title=\"{}\">{}</span>",
-                                esc(&tip),
-                                esc(&fmt_lag_ms(ns))
-                            )
-                        }
-                    }
-                    None => "—".to_string(),
-                }
-            };
-            let transport = match r.transport_p50_ns {
-                Some(ns) => format!(
-                    "<span title=\"Transport p50 = time from producer offer() returning to the consumer reading the message over Aeron IPC (shared memory). Excludes target scheduling wait and consumer processing.\">{}</span>",
-                    esc(&fmt_us(ns))
-                ),
-                None => "—".to_string(),
-            };
-            let speed = if r.unpaced {
-                match (r.realtime_multiple, r.data_span_ns, r.elapsed_ns) {
-                    (Some(m), Some(span), Some(elapsed)) => format!(
-                        "unpaced: {} of data in {} ({} realtime)",
-                        fmt_duration_words(span),
-                        fmt_duration_words(elapsed),
-                        fmt_realtime_multiple(m)
-                    ),
-                    (Some(m), _, _) => format!("unpaced ({} realtime)", fmt_realtime_multiple(m)),
-                    _ => "inf".to_string(),
-                }
-            } else {
-                r.speed.clone()
-            };
-            let when = if r.started_unix_ms > 0 {
-                time_tag(r.started_unix_ms)
-            } else {
-                "—".to_string()
-            };
-            let drift = if r.unpaced {
-                "n/a (unpaced)".to_string()
-            } else {
-                match (r.drift_ns, r.drift_fail) {
-                    (Some(d), Some(fail)) if fail => {
-                        format!("{:.3} ms ⚠", d as f64 / 1_000_000.0)
-                    }
-                    (Some(d), Some(_)) if drift_is_negligible(d) => {
-                        let max_ms = r.max_drift_ns.unwrap_or(100_000_000) as f64 / 1_000_000.0;
-                        format!(
-                            "<span title=\"change in lag from first to last paced record; magnitude ≤ 1 ms is negligible (fail threshold {} ms)\">{:.3} ms</span> <span class=\"badge complete\">negligible</span>",
-                            max_ms,
-                            d as f64 / 1_000_000.0
-                        )
-                    }
-                    (Some(d), Some(_)) => format!("{:.3} ms", d as f64 / 1_000_000.0),
-                    _ => "—".to_string(),
-                }
-            };
-            let duration = match (r.started_unix_ms, r.ended_unix_ms) {
-                (s, Some(e)) if e >= s => {
-                    let ns = (e - s) * 1_000_000;
-                    if ns < 1_000_000_000 {
-                        format!("{:.1} ms", ns as f64 / 1_000_000.0)
-                    } else {
-                        format!("{:.2} s", ns as f64 / 1_000_000_000.0)
-                    }
-                }
-                _ => "—".to_string(),
-            };
-            let status_extra = r
-                .error
-                .as_deref()
-                .or(r.reason.as_deref())
-                .map(|s| format!(" <span class=\"muted\">{}</span>", esc(s)))
-                .unwrap_or_default();
-            rows.push_str(&format!(
-                "<tr><td data-label=\"When\" class=\"mono\">{when}</td>\
-                 <td data-label=\"Run\" class=\"mono\"><a href=\"/runs/{id}\">{id}</a></td>\
-                 <td data-label=\"Speed\">{speed}</td>\
-                 <td data-label=\"Records\">{records}</td>\
-                 <td data-label=\"Status\"><span class=\"badge {status}\">{status}</span>{status_extra}</td>\
-                 <td data-label=\"Drift\" class=\"mono\">{drift}</td><td data-label=\"Lag p99\" class=\"mono\">{lag}</td>\
-                 <td data-label=\"Transport p50\" class=\"mono\">{transport}</td>\
-                 <td data-label=\"Duration\" class=\"mono\">{duration}</td></tr>",
-                when = when,
-                id = esc(&r.id),
-                speed = esc(&speed),
-                records = r
-                    .records
-                    .map(|n| n.to_string())
-                    .unwrap_or_else(|| "—".to_string()),
-                status = esc(&r.status),
-                drift = drift,
-                lag = lag,
-                transport = transport,
-                duration = duration,
-            ));
-        }
-        let head = if file.is_empty() {
-            "<span class=\"mono\">unknown dataset</span>".to_string()
-        } else {
-            format!(
-                "<span class=\"mono\">{}</span> <a href=\"/runs?file={}\" title=\"only runs of this file\">⧉</a>",
-                esc(file),
-                url_encode(file)
-            )
-        };
-        groups_html.push_str(&format!(
-            "<section class=\"dataset-group\" data-dataset=\"{dataset_attr}\">\
-             <h2 class=\"dataset-head\">{head} <span class=\"muted group-count\">{n} run(s)</span></h2>\
-             <div class=\"wrap\"><table class=\"responsive\"><thead><tr>\
-             <th>When (local)</th><th>Run</th><th>Speed</th><th>Records</th>\
-             <th>Status</th><th>Drift</th><th title=\"Lag = offer time − scheduled target time. P99 = 99% of records were offered within this delay of target; the slowest 1% were later.\">Lag p99</th><th>Transport p50</th><th>Duration</th>\
-             </tr></thead><tbody>{rows}</tbody></table></div></section>",
-            dataset_attr = esc(file),
-            head = head,
-            n = runs.len(),
-            rows = rows,
-        ));
-    };
     for (file, runs) in &by_dataset {
-        render_group(file, runs, &mut groups_html);
+        let rel = rel_from_params_file(file);
+        let info = datasets.iter().find(|d| d.rel == rel);
+        groups_html.push_str(&render_run_group(file, runs, info));
     }
     if !unknown.is_empty() {
-        render_group("", &unknown, &mut groups_html);
+        groups_html.push_str(&render_run_group("", &unknown, None));
     }
     if groups_html.is_empty() {
         groups_html =
