@@ -1302,16 +1302,11 @@ fn page_dataset_detail(app: &Arc<App>, rel: &str, query: &BTreeMap<String, Strin
         .records
         .map(|n| n.to_string())
         .unwrap_or_else(|| "?".to_string());
-    let records_sub = if d.records.is_none() {
-        "large file; count not decoded"
-    } else {
-        ""
-    };
     let duration_val = dataset_duration_ns(d)
         .map(fmt_duration_words)
         .unwrap_or_else(|| "—".to_string());
     let duration_sub = match (d.data_start_ns, d.data_end_ns) {
-        (Some(s), Some(e)) => format!("data {} → {}", fmt_utc_ns(s), fmt_utc_ns(e)),
+        (Some(s), Some(e)) => format!("{} → {}", fmt_utc_ns(s), fmt_utc_ns(e)),
         _ => String::new(),
     };
     let symbols_val = if d.symbols.is_empty() {
@@ -1364,10 +1359,14 @@ fn page_dataset_detail(app: &Arc<App>, rel: &str, query: &BTreeMap<String, Strin
     if !duration_sub.is_empty() {
         push("Data span (UTC)", esc(&duration_sub));
     }
-    push(
-        "Records",
-        format!("{} {}", esc(&records_val), esc(records_sub)),
-    );
+    if d.records.is_some() {
+        push("Records", esc(&records_val));
+    } else {
+        push(
+            "Records",
+            "<span class=\"muted\">large file — count not decoded</span>".to_string(),
+        );
+    }
     push("Size", esc(&human_size(d.size)));
     push("Symbols", esc(&symbols_val));
     push(
