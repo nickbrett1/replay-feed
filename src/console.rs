@@ -2647,6 +2647,21 @@ const RUN_TABLE_HEAD: &str = "<thead><tr>\
 <th>Status</th><th class=\"col-drift\">Drift</th><th title=\"Lag = offer time − scheduled target time. P99 = 99% of records were offered within this delay of target; the slowest 1% were later.\">Lag p99</th><th class=\"col-dur\">Duration</th><th></th>\
 </tr></thead>";
 
+/// Human-readable fallback name for a dataset file when its header info is
+/// not available: just the file stem, not the long request-tree path.
+fn dataset_label_from_file(file: &str) -> String {
+    let base = file.rsplit('/').next().unwrap_or(file);
+    let stem = base
+        .strip_suffix(".dbn.zst")
+        .or_else(|| base.strip_suffix(".dbn"))
+        .unwrap_or(base);
+    if stem.is_empty() {
+        base.to_string()
+    } else {
+        stem.to_string()
+    }
+}
+
 fn render_run_group(file: &str, runs: &[&RunRow], info: Option<&DatasetInfo>) -> String {
     let rows = render_run_rows(runs);
     let head = if file.is_empty() {
@@ -2657,41 +2672,58 @@ fn render_run_group(file: &str, runs: &[&RunRow], info: Option<&DatasetInfo>) ->
     } else {
         let rel = rel_from_params_file(file);
         let href = dataset_href(rel);
+        let fallback = dataset_label_from_file(file);
         let title = info
             .map(|d| d.dataset.clone())
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| rel.to_string());
+            .unwrap_or_else(|| fallback.clone());
         let mut facts: Vec<String> = Vec::new();
-        if let Some(d) = info {
-            if !d.schema.is_empty() && d.schema != "unknown" {
-                facts.push(format!("<span class=\"badge\">{}</span>", esc(&d.schema)));
+        match info {
+            Some(d) => {
+                if !d.schema.is_empty() && d.schema != "unknown" {
+                    facts.push(format!("<span class=\"badge\">{}</span>", esc(&d.schema)));
+                }
+                if let Some(date) = d.file_date.as_ref().or(d.header_date.as_ref()) {
+                    facts.push(format!("<span>{}</span>", esc(date)));
+                }
+                if let Some(ns) = dataset_duration_ns(d) {
+                    let tip = format!(
+                        "ts_event span {} → {}",
+                        fmt_utc_ns(d.start_ns),
+                        d.end_ns.map(fmt_utc_ns).unwrap_or_else(|| "?".to_string())
+                    );
+                    facts.push(format!(
+                        "<span title=\"{}\">{}</span>",
+                        esc(&tip),
+                        esc(&fmt_duration_words(ns))
+                    ));
+                }
+                facts.push(format!("<span>{}</span>", human_size(d.size)));
+                if !d.symbols.is_empty() {
+                    let few: Vec<String> = d.symbols.iter().take(4).cloned().collect();
+                    let more = if d.symbols.len() > few.len() {
+                        format!(" +{}", d.symbols.len() - few.len())
+                    } else {
+                        String::new()
+                    };
+                    facts.push(format!(
+                        "<span title=\"{}\"><strong>{}</strong> symbols <span class=\"mono\">({}{})</span></span>",
+                        esc(&d.symbols.join(", ")),
+                        d.symbols.len(),
+                        esc(&few.join(", ")),
+                        more
+                    ));
+                }
+                if let Some(n) = d.records {
+                    facts.push(format!("<span>{n} records</span>"));
+                }
             }
-            if let Some(date) = d.file_date.as_ref().or(d.header_date.as_ref()) {
-                facts.push(format!("<span>{}</span>", esc(date)));
-            }
-            if !d.symbols.is_empty() {
-                let few: Vec<String> = d.symbols.iter().take(4).cloned().collect();
-                let more = if d.symbols.len() > few.len() {
-                    format!(" (+{})", d.symbols.len() - few.len())
-                } else {
-                    String::new()
-                };
+            None => {
                 facts.push(format!(
-                    "<span title=\"{}\">{}{}</span>",
-                    esc(&d.symbols.join(", ")),
-                    esc(&few.join(", ")),
-                    more
+                    "<span title=\"{}\">dataset file not found under this console's datasets root</span>",
+                    esc(file)
                 ));
             }
-            if let Some(n) = d.records {
-                facts.push(format!("<span>{n} records</span>"));
-            }
-            facts.push(format!(
-                "<span>{} → {}</span>",
-                fmt_utc_ns(d.start_ns),
-                d.end_ns.map(fmt_utc_ns).unwrap_or_else(|| "?".to_string())
-            ));
-            facts.push(format!("<span>{}</span>", human_size(d.size)));
         }
         let facts_html = if facts.is_empty() {
             String::new()
@@ -2703,8 +2735,7 @@ fn render_run_group(file: &str, runs: &[&RunRow], info: Option<&DatasetInfo>) ->
         };
         format!(
             "<div class=\"dataset-group-head\"><div class=\"dataset-title\">\
-             <h2><a href=\"{href}\">{title}</a></h2>\
-             <div class=\"dataset-path muted mono\">{file}</div>{facts_html}\
+             <h2><a href=\"{href}\" title=\"{full_path}\">{title}</a></h2>{facts_html}\
              </div><div class=\"dataset-actions\">\
              <span class=\"group-count\">{} run(s)</span>\
              <a class=\"btn\" href=\"{href}\">Open dataset</a>\
@@ -2712,7 +2743,7 @@ fn render_run_group(file: &str, runs: &[&RunRow], info: Option<&DatasetInfo>) ->
             runs.len(),
             href = href,
             title = esc(&title),
-            file = esc(file),
+            full_path = esc(file),
             facts_html = facts_html,
         )
     };
