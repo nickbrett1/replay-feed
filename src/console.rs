@@ -694,6 +694,11 @@ tr:hover td{background:#0f2943}
 .mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.85rem}
 .muted{color:#7d9ab5;overflow-wrap:anywhere}
 .wrap{overflow-x:auto;-webkit-overflow-scrolling:touch}
+.wrap.scroll{overflow-x:auto;-webkit-overflow-scrolling:touch}
+table.data-table{font-size:.9rem}
+table.data-table td{padding:8px 10px}
+table.data-table td:first-child{min-width:210px}
+.dataset-facts-dl{background:#0d2238;border:1px solid #1c3f63;border-radius:12px;padding:12px 16px;margin:0 0 12px}
 .cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px;margin:14px 0}
 .card{background:#0d2238;border:1px solid #1c3f63;border-radius:12px;padding:14px;min-width:0}
 .card .k{font-size:.75rem;color:#8fb3cf;text-transform:uppercase;letter-spacing:.06em}
@@ -769,6 +774,10 @@ footer{text-align:center;color:#587a96;font-size:.78rem;padding:24px}
   .range-foot button.btn-reset{width:auto;margin-top:0}
   button{width:100%;margin-top:20px;padding:13px 16px;font-size:1.05rem}
   .wrap{overflow-x:visible}
+  .wrap.scroll{overflow-x:auto;margin:0 -12px;padding:0 12px}
+  table.data-table{font-size:.8rem}
+  table.data-table th,table.data-table td{padding:7px 8px}
+  table.data-table td:first-child{min-width:170px}
   table.responsive{border:none;background:transparent}
   table.responsive thead{display:none}
   table.responsive,table.responsive tbody,table.responsive tr,table.responsive td{display:block;width:100%}
@@ -1116,7 +1125,7 @@ fn dataset_date_key(d: &DatasetInfo) -> String {
 fn page_datasets(app: &Arc<App>, query: &BTreeMap<String, String>) -> Response {
     let sort = query.get("sort").map(String::as_str).unwrap_or("name");
     let sort = match sort {
-        "date" | "size" | "duration" | "symbols" | "records" | "name" => sort,
+        "date" | "size" | "duration" | "symbols" | "name" => sort,
         _ => "name",
     };
     let dir = match query.get("dir").map(String::as_str) {
@@ -1138,7 +1147,6 @@ fn page_datasets(app: &Arc<App>, query: &BTreeMap<String, String>) -> Response {
             "size" => a.size.cmp(&b.size),
             "duration" => dataset_duration_ns(a).cmp(&dataset_duration_ns(b)),
             "symbols" => a.symbols.len().cmp(&b.symbols.len()),
-            "records" => a.records.cmp(&b.records),
             _ => a.rel.cmp(&b.rel),
         };
         if dir == "desc" {
@@ -1147,13 +1155,12 @@ fn page_datasets(app: &Arc<App>, query: &BTreeMap<String, String>) -> Response {
             ord
         }
     });
-    let sort_fields: [(&str, &str); 6] = [
+    let sort_fields: [(&str, &str); 5] = [
         ("name", "Name"),
         ("date", "Date"),
         ("size", "Size"),
         ("duration", "Duration"),
         ("symbols", "Symbols"),
-        ("records", "Records"),
     ];
     let mut sort_bar =
         String::from("<div class=\"sort-bar\"><span class=\"sort-label\">Sort by</span>");
@@ -1244,21 +1251,16 @@ fn page_datasets(app: &Arc<App>, query: &BTreeMap<String, String>) -> Response {
         let duration_cell = dataset_duration_ns(d)
             .map(fmt_duration_words)
             .unwrap_or_else(|| "—".to_string());
-        let records_cell = match d.records {
-            Some(n) => n.to_string(),
-            None => "<span class=\"muted\">large file</span>".to_string(),
-        };
         rows.push_str(&format!(
-            "<tr><td data-label=\"Dataset\">{dataset_cell}</td><td data-label=\"Date\">{date_cell}</td>\
-             <td data-label=\"Duration\" class=\"mono\">{duration_cell}</td>\
-             <td data-label=\"Records\" class=\"mono\">{records_cell}</td><td data-label=\"Symbols\">{symbols_cell}</td>\
-             <td data-label=\"Size\" class=\"mono\">{size}</td><td data-label=\"Runs\">{last_run}</td></tr>",
+            "<tr><td>{dataset_cell}</td><td>{date_cell}</td>\
+             <td class=\"mono\">{duration_cell}</td>\
+             <td>{symbols_cell}</td><td class=\"mono\">{size}</td><td>{last_run}</td></tr>",
             size = human_size(d.size),
         ));
     }
     if datasets.is_empty() {
         rows = format!(
-            "<tr><td colspan=\"7\" class=\"muted\">No .dbn.zst files under {}</td></tr>",
+            "<tr><td colspan=\"6\" class=\"muted\">No .dbn.zst files under {}</td></tr>",
             esc(&app.cfg.datasets_root.display().to_string())
         );
     }
@@ -1266,27 +1268,13 @@ fn page_datasets(app: &Arc<App>, query: &BTreeMap<String, String>) -> Response {
         "<h1>Datasets</h1><p class=\"muted\">Pick a dataset to see its details, past runs and start a replay. \
          {} file(s) under <span class=\"mono\">{}</span>.</p>\
          {sort_bar}\
-         <div class=\"wrap\"><table class=\"responsive\"><thead><tr><th>Dataset</th><th>Date</th><th>Duration</th>\
-         <th>Records</th><th>Symbols</th><th>Size</th><th>Runs</th></tr></thead>\
+         <div class=\"wrap scroll\"><table class=\"data-table\"><thead><tr><th>Dataset</th><th>Date</th><th>Duration</th>\
+         <th>Symbols</th><th>Size</th><th>Runs</th></tr></thead>\
          <tbody>{rows}</tbody></table></div>",
         datasets.len(),
         esc(&app.cfg.datasets_root.display().to_string()),
     );
     Response::html(200, page("Datasets", "datasets", &body))
-}
-
-fn card(label: &str, value: &str, sub: &str) -> String {
-    let sub_html = if sub.is_empty() {
-        String::new()
-    } else {
-        format!("<div class=\"s\">{}</div>", esc(sub))
-    };
-    format!(
-        "<div class=\"card\"><div class=\"k\">{}</div><div class=\"v\">{}</div>{}</div>",
-        esc(label),
-        value,
-        sub_html
-    )
 }
 
 fn page_dataset_detail(app: &Arc<App>, rel: &str, query: &BTreeMap<String, String>) -> Response {
@@ -1305,10 +1293,6 @@ fn page_dataset_detail(app: &Arc<App>, rel: &str, query: &BTreeMap<String, Strin
         })
         .collect();
     let open_form = query.get("run").is_some();
-    let date_sub = match (&d.file_date, &d.header_date) {
-        (Some(f), Some(h)) if f != h => format!("header {h}"),
-        _ => String::new(),
-    };
     let date_val = d
         .file_date
         .as_deref()
@@ -1358,28 +1342,43 @@ fn page_dataset_detail(app: &Arc<App>, rel: &str, query: &BTreeMap<String, Strin
             esc(&d.symbols.join(", "))
         )
     };
-    let cards = format!(
-        "<div class=\"cards\">{}{}{}{}{}{}{}</div>",
-        card(
-            "Dataset",
-            &format!("<strong>{}</strong>", esc(&d.dataset)),
-            &d.schema
-        ),
-        card("Date", &esc(date_val), &date_sub),
-        card("Duration", &esc(&duration_val), &duration_sub),
-        card("Records", &records_val, records_sub),
-        card("Size", &human_size(d.size), ""),
-        card("Symbols", &esc(&symbols_val), ""),
-        card(
-            "ts_event span (UTC)",
-            &esc(&format!(
-                "{} → {}",
-                fmt_utc_ns(d.start_ns),
-                d.end_ns.map(fmt_utc_ns).unwrap_or_else(|| "?".to_string())
-            )),
-            "",
-        ),
+    let mut facts = String::new();
+    let mut push = |k: &str, v: String| {
+        facts.push_str(&format!("<dt>{}</dt><dd>{}</dd>", esc(k), v));
+    };
+    push(
+        "Schema",
+        esc(&if d.schema.is_empty() {
+            "unknown".to_string()
+        } else {
+            d.schema.clone()
+        }),
     );
+    push("Date", esc(date_val));
+    if let (Some(f), Some(h)) = (&d.file_date, &d.header_date) {
+        if f != h {
+            push("Header date", esc(h));
+        }
+    }
+    push("Duration", esc(&duration_val));
+    if !duration_sub.is_empty() {
+        push("Data span (UTC)", esc(&duration_sub));
+    }
+    push(
+        "Records",
+        format!("{} {}", esc(&records_val), esc(records_sub)),
+    );
+    push("Size", esc(&human_size(d.size)));
+    push("Symbols", esc(&symbols_val));
+    push(
+        "ts_event span (UTC)",
+        esc(&format!(
+            "{} → {}",
+            fmt_utc_ns(d.start_ns),
+            d.end_ns.map(fmt_utc_ns).unwrap_or_else(|| "?".to_string())
+        )),
+    );
+    let facts = format!("<dl class=\"dataset-facts-dl\">{facts}</dl>");
     let run_form = render_run_form(app, d, open_form);
     let runs_section = if runs.is_empty() {
         "<p class=\"muted\">No runs of this dataset yet — start one above.</p>".to_string()
@@ -1393,13 +1392,13 @@ fn page_dataset_detail(app: &Arc<App>, rel: &str, query: &BTreeMap<String, Strin
         "<p class=\"muted\"><a href=\"/datasets\">← All datasets</a></p>\
          <h1>{dataset}</h1>\
          <p class=\"muted mono\">{path}</p>\
-         {cards}{symbols_detail}\
+         {facts}{symbols_detail}\
          {run_form}\
          <h2>Runs of this dataset ({n})</h2>\
          {runs_section}",
         dataset = esc(&d.dataset),
         path = esc(&d.rel),
-        cards = cards,
+        facts = facts,
         symbols_detail = symbols_detail,
         run_form = run_form,
         n = runs.len(),
@@ -3807,6 +3806,10 @@ mod tests {
         assert!(html.find("AAA.ITCH").unwrap() < html.find("BBB.ITCH").unwrap());
         assert!(html.contains("sort=size"));
         assert!(html.contains("href=\"/datasets/ds%2FAAA-20230914.dbn.zst\""));
+        // The dataset list stays a compact, scrollable table on every screen
+        // size rather than collapsing into tall cards on mobile.
+        assert!(html.contains("<table class=\"data-table\">"));
+        assert!(!html.contains("class=\"responsive\""));
         let _ = std::fs::remove_dir_all(&root);
     }
 
