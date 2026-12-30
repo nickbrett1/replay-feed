@@ -780,6 +780,7 @@ footer{text-align:center;color:#587a96;font-size:.78rem;padding:24px}
   table.data-table{font-size:.8rem}
   table.data-table th,table.data-table td{padding:7px 8px}
   table.data-table .col-date{display:none}
+  .sort-bar .sort-date{display:none}
   table.data-table .sym-preview{display:none}
   table.data-table th,table.data-table td{padding:7px 6px}
   table.data-table td:first-child{min-width:96px;max-width:130px}
@@ -1191,7 +1192,7 @@ fn page_datasets(app: &Arc<App>, query: &BTreeMap<String, String>) -> Response {
             ""
         };
         sort_bar.push_str(&format!(
-            "<a class=\"pill{}\" href=\"/datasets?sort={key}&dir={next_dir}\">{label}{arrow}</a>",
+            "<a class=\"pill{} sort-{key}\" href=\"/datasets?sort={key}&dir={next_dir}\">{label}{arrow}</a>",
             if active { " active" } else { "" }
         ));
     }
