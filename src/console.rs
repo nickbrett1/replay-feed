@@ -1388,7 +1388,7 @@ fn page_dataset_detail(app: &Arc<App>, rel: &str, query: &BTreeMap<String, Strin
         "<p class=\"muted\">No runs of this dataset yet — start one above.</p>".to_string()
     } else {
         format!(
-            "<div class=\"wrap\"><table class=\"responsive\">{RUN_TABLE_HEAD}<tbody>{}</tbody></table></div>",
+            "<div class=\"wrap scroll\"><table class=\"data-table\">{RUN_TABLE_HEAD}<tbody>{}</tbody></table></div>",
             render_run_rows(&runs)
         )
     };
@@ -2088,7 +2088,6 @@ struct RunRow {
     status: String,
     started_unix_ms: u64,
     ended_unix_ms: Option<u64>,
-    records: Option<u64>,
     params_file: Option<String>,
     speed: String,
     ts_field: Option<String>,
@@ -2098,7 +2097,6 @@ struct RunRow {
     drift_fail: Option<bool>,
     max_drift_ns: Option<i64>,
     lag_p99_ns: Option<i64>,
-    transport_p50_ns: Option<i64>,
     realtime_multiple: Option<f64>,
     data_span_ns: Option<u64>,
     elapsed_ns: Option<u64>,
@@ -2136,7 +2134,7 @@ fn metric_records(run_dir: &Path) -> (Option<Value>, Option<Value>) {
 fn read_run_row(run_dir: &Path, id: &str) -> Option<RunRow> {
     let doc = read_run_json(run_dir)?;
     let params = doc.get("params").cloned().unwrap_or_else(|| json!({}));
-    let (summary, analysis) = metric_records(run_dir);
+    let (summary, _analysis) = metric_records(run_dir);
     let started = params
         .get("started_unix_ms")
         .and_then(Value::as_u64)
@@ -2163,10 +2161,6 @@ fn read_run_row(run_dir: &Path, id: &str) -> Option<RunRow> {
     let lag_p99_ns = summary
         .as_ref()
         .and_then(|s| s.pointer("/metric1_lag_ns/p99_ns"))
-        .and_then(Value::as_i64);
-    let transport_p50_ns = analysis
-        .as_ref()
-        .and_then(|a| a.pointer("/transport_cost_ns/p50_ns"))
         .and_then(Value::as_i64);
     let realtime_multiple = summary
         .as_ref()
@@ -2210,10 +2204,6 @@ fn read_run_row(run_dir: &Path, id: &str) -> Option<RunRow> {
             .to_string(),
         started_unix_ms: started,
         ended_unix_ms: doc.get("ended_unix_ms").and_then(Value::as_u64),
-        records: doc
-            .get("records")
-            .and_then(Value::as_u64)
-            .or_else(|| params.get("max_records").and_then(Value::as_u64)),
         params_file: params
             .get("file")
             .and_then(Value::as_str)
@@ -2239,7 +2229,6 @@ fn read_run_row(run_dir: &Path, id: &str) -> Option<RunRow> {
         drift_fail,
         max_drift_ns,
         lag_p99_ns,
-        transport_p50_ns,
         realtime_multiple,
         data_span_ns,
         elapsed_ns,
@@ -2586,13 +2575,6 @@ fn render_run_rows(runs: &[&RunRow]) -> String {
                 None => "—".to_string(),
             }
         };
-        let transport = match r.transport_p50_ns {
-            Some(ns) => format!(
-                "<span title=\"Transport p50 = time from producer offer() returning to the consumer reading the message over Aeron IPC (shared memory). Excludes target scheduling wait and consumer processing.\">{}</span>",
-                esc(&fmt_us(ns))
-            ),
-            None => "—".to_string(),
-        };
         let speed = if r.unpaced {
             match (r.realtime_multiple, r.data_span_ns, r.elapsed_ns) {
                 (Some(m), Some(span), Some(elapsed)) => format!(
@@ -2650,26 +2632,19 @@ fn render_run_rows(runs: &[&RunRow]) -> String {
             .unwrap_or_default();
         let rerun = rerun_form(r, "Re-run");
         rows.push_str(&format!(
-            "<tr><td data-label=\"When\" class=\"mono\">{when}</td>\
-             <td data-label=\"Run\" class=\"mono\"><a href=\"/runs/{id}\">{id}</a></td>\
-             <td data-label=\"Speed\">{speed}</td>\
-             <td data-label=\"Records\">{records}</td>\
-             <td data-label=\"Status\"><span class=\"badge {status}\">{status}</span>{status_extra}</td>\
-             <td data-label=\"Drift\" class=\"mono\">{drift}</td><td data-label=\"Lag p99\" class=\"mono\">{lag}</td>\
-             <td data-label=\"Transport p50\" class=\"mono\">{transport}</td>\
-             <td data-label=\"Duration\" class=\"mono\">{duration}</td>\
-             <td data-label=\"\">{rerun}</td></tr>",
+            "<tr><td class=\"mono\">{when}</td>\
+             <td class=\"mono\"><a href=\"/runs/{id}\">{id}</a></td>\
+             <td>{speed}</td>\
+             <td><span class=\"badge {status}\">{status}</span>{status_extra}</td>\
+             <td class=\"mono\">{drift}</td><td class=\"mono\">{lag}</td>\
+             <td class=\"mono\">{duration}</td>\
+             <td>{rerun}</td></tr>",
             when = when,
             id = esc(&r.id),
             speed = esc(&speed),
-            records = r
-                .records
-                .map(|n| n.to_string())
-                .unwrap_or_else(|| "—".to_string()),
             status = esc(&r.status),
             drift = drift,
             lag = lag,
-            transport = transport,
             duration = duration,
         ));
     }
@@ -2677,8 +2652,8 @@ fn render_run_rows(runs: &[&RunRow]) -> String {
 }
 
 const RUN_TABLE_HEAD: &str = "<thead><tr>\
-<th>When (local)</th><th>Run</th><th>Speed</th><th>Records</th>\
-<th>Status</th><th>Drift</th><th title=\"Lag = offer time − scheduled target time. P99 = 99% of records were offered within this delay of target; the slowest 1% were later.\">Lag p99</th><th>Transport p50</th><th>Duration</th><th></th>\
+<th>When (local)</th><th>Run</th><th>Speed</th>\
+<th>Status</th><th>Drift</th><th title=\"Lag = offer time − scheduled target time. P99 = 99% of records were offered within this delay of target; the slowest 1% were later.\">Lag p99</th><th>Duration</th><th></th>\
 </tr></thead>";
 
 fn render_run_group(file: &str, runs: &[&RunRow], info: Option<&DatasetInfo>) -> String {
@@ -2752,7 +2727,7 @@ fn render_run_group(file: &str, runs: &[&RunRow], info: Option<&DatasetInfo>) ->
     };
     format!(
         "<section class=\"dataset-group\" data-dataset=\"{dataset_attr}\">{head}\
-         <div class=\"wrap\"><table class=\"responsive\">{RUN_TABLE_HEAD}<tbody>{rows}</tbody></table></div></section>",
+         <div class=\"wrap scroll\"><table class=\"data-table\">{RUN_TABLE_HEAD}<tbody>{rows}</tbody></table></div></section>",
         dataset_attr = esc(file),
         head = head,
         rows = rows,
