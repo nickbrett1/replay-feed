@@ -521,12 +521,28 @@ fn route(app: &Arc<App>, req: &Request) -> Response {
                 extra: Vec::new(),
             }
         }
-        ("GET", "/datasets") => page_datasets(app),
+        ("GET", "/datasets") => page_datasets(app, &req.query),
         ("GET", p) if p.starts_with("/datasets/") => {
             let rel = url_decode(&p["/datasets/".len()..]);
-            page_dataset_detail(app, &rel)
+            page_dataset_detail(app, &rel, &req.query)
         }
-        ("GET", "/new") => page_new(app, &req.query),
+        ("GET", "/new") => {
+            // Launching a run happens from a dataset's page now; keep old
+            // links working by sending them to the right dataset.
+            let dest = match req
+                .query
+                .get("file")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+            {
+                Some(f) => format!(
+                    "/datasets/{}?run=1#run-form",
+                    url_encode(rel_from_params_file(f))
+                ),
+                None => "/datasets".to_string(),
+            };
+            Response::redirect(&dest)
+        }
         ("POST", "/runs") => match start_run(app, &req.form) {
             Ok(run_id) => Response::redirect(&format!("/runs/{run_id}")),
             Err(e) => {
@@ -629,14 +645,13 @@ fn page(title: &str, active: &str, body: &str) -> String {
          <title>{title} · replay-console</title>\n\
          <style>\n{style}\n</style></head>\n<body>\n\
          <header><div class=\"brand\"><img src=\"/icon-192.png\" alt=\"\"><span>replay-console</span></div>\
-         <nav>{datasets}{runs}{new}</nav></header>\n<main>{body}</main>\n\
+         <nav>{datasets}{runs}</nav></header>\n<main>{body}</main>\n\
          <footer>replay-feed · ryzen</footer>\n{clock_js}\n</body></html>",
         title = esc(title),
         clock_js = CLOCK_JS,
         style = CSS,
         datasets = nav("/datasets", "Datasets", "datasets"),
         runs = nav("/runs", "Runs", "runs"),
-        new = nav("/new", "New run", "new"),
         body = body,
     )
 }
@@ -711,6 +726,22 @@ button.btn-reset:hover{background:#1b5d94}
 .range-foot .mono{color:#9fc4e0}
 .range-row input:disabled,.range-row select:disabled{opacity:.55}
 td .btn{margin-top:0;padding:5px 10px}
+.sort-bar{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:0 0 14px}
+.sort-bar .sort-label{font-size:.75rem;color:#8fb3cf;text-transform:uppercase;letter-spacing:.06em;margin-right:2px}
+.pill{display:inline-flex;align-items:center;gap:3px;padding:5px 11px;border-radius:999px;background:#0e2c4a;border:1px solid #1c3f63;color:#bfe4ff;text-decoration:none;font-size:.84rem;font-weight:600;white-space:nowrap}
+.pill:hover{background:#16426c;color:#fff}
+.pill.active{background:#1b5d94;border-color:#2a79b8;color:#fff}
+details.run-launch{margin:16px 0}
+details.run-launch > summary{list-style:none;display:inline-block;padding:9px 16px;border-radius:8px;background:#1e88c9;color:#fff;font-weight:700;cursor:pointer}
+details.run-launch > summary::-webkit-details-marker{display:none}
+details.run-launch > summary:hover{background:#2a9adf}
+details.run-launch[open] > summary{background:#12395f;border:1px solid #1c3f63;margin-bottom:10px}
+.run-launch-body{padding:2px 16px 18px;border:1px solid #1c3f63;border-radius:12px;background:#0d2238}
+.inline-form{display:inline;margin:0}
+button.btn-sm{margin-top:0;padding:4px 10px;min-height:32px;font-size:.8rem;background:#12395f;color:#cfe6fa;font-weight:600}
+button.btn-sm:hover{background:#1b5d94}
+.rerun-box{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:14px 0 4px}
+.rerun-box button{margin-top:0}
 dl{display:grid;grid-template-columns:max-content 1fr;gap:6px 18px;margin:0}
 dt{color:#8fb3cf}
 dd{margin:0;word-break:break-word}
@@ -719,7 +750,9 @@ footer{text-align:center;color:#587a96;font-size:.78rem;padding:24px}
   body{font-size:16px}
   header{padding:10px 12px;padding-top:calc(10px + env(safe-area-inset-top))}
   .brand img{width:26px;height:26px}
-  nav{width:100%;display:grid;grid-template-columns:repeat(3,1fr);gap:6px}
+  nav{width:100%;display:grid;grid-template-columns:repeat(2,1fr);gap:6px}
+  .inline-form{display:block;margin:6px 0 0}
+  .inline-form button{width:auto;margin-top:0;padding:7px 12px;font-size:.85rem}
   nav a{margin:0;text-align:center;padding:11px 6px;font-size:.95rem;background:#0e2c4a}
   nav a.active{background:#1b5d94}
   main{padding:14px 12px calc(36px + env(safe-area-inset-bottom))}
@@ -1062,9 +1095,95 @@ fn list_datasets(app: &Arc<App>) -> Vec<DatasetInfo> {
     out
 }
 
-fn page_datasets(app: &Arc<App>) -> Response {
-    let datasets = list_datasets(app);
+fn dataset_duration_ns(d: &DatasetInfo) -> Option<u64> {
+    let span = match (d.data_start_ns, d.data_end_ns) {
+        (Some(s), Some(e)) if e >= s => Some(e - s),
+        _ => None,
+    };
+    span.or_else(|| match (d.start_ns, d.end_ns) {
+        (s, Some(e)) if s > 0 && e >= s => Some(e - s),
+        _ => None,
+    })
+}
+
+fn dataset_date_key(d: &DatasetInfo) -> String {
+    d.file_date
+        .clone()
+        .or_else(|| d.header_date.clone())
+        .unwrap_or_default()
+}
+
+fn page_datasets(app: &Arc<App>, query: &BTreeMap<String, String>) -> Response {
+    let sort = query.get("sort").map(String::as_str).unwrap_or("name");
+    let sort = match sort {
+        "date" | "size" | "duration" | "symbols" | "records" | "name" => sort,
+        _ => "name",
+    };
+    let dir = match query.get("dir").map(String::as_str) {
+        Some("desc") => "desc",
+        Some("asc") => "asc",
+        _ => {
+            if sort == "name" {
+                "asc"
+            } else {
+                "desc"
+            }
+        }
+    };
+    let mut datasets = list_datasets(app);
     let runs = list_runs(app);
+    datasets.sort_by(|a, b| {
+        let ord = match sort {
+            "date" => dataset_date_key(a).cmp(&dataset_date_key(b)),
+            "size" => a.size.cmp(&b.size),
+            "duration" => dataset_duration_ns(a).cmp(&dataset_duration_ns(b)),
+            "symbols" => a.symbols.len().cmp(&b.symbols.len()),
+            "records" => a.records.cmp(&b.records),
+            _ => a.rel.cmp(&b.rel),
+        };
+        if dir == "desc" {
+            ord.reverse()
+        } else {
+            ord
+        }
+    });
+    let sort_fields: [(&str, &str); 6] = [
+        ("name", "Name"),
+        ("date", "Date"),
+        ("size", "Size"),
+        ("duration", "Duration"),
+        ("symbols", "Symbols"),
+        ("records", "Records"),
+    ];
+    let mut sort_bar =
+        String::from("<div class=\"sort-bar\"><span class=\"sort-label\">Sort by</span>");
+    for (key, label) in sort_fields {
+        let active = sort == key;
+        let next_dir = if active && dir == "desc" {
+            "asc"
+        } else if active {
+            "desc"
+        } else if key == "name" {
+            "asc"
+        } else {
+            "desc"
+        };
+        let arrow = if active {
+            if dir == "desc" {
+                " ↓"
+            } else {
+                " ↑"
+            }
+        } else {
+            ""
+        };
+        sort_bar.push_str(&format!(
+            "<a class=\"pill{}\" href=\"/datasets?sort={key}&dir={next_dir}\">{label}{arrow}</a>",
+            if active { " active" } else { "" }
+        ));
+    }
+    sort_bar.push_str("</div>");
+
     let mut rows = String::new();
     for d in &datasets {
         let href = dataset_href(&d.rel);
@@ -1077,35 +1196,29 @@ fn page_datasets(app: &Arc<App>) -> Response {
                     .unwrap_or(false)
             })
             .collect();
-        let runs_link = format!("<a href=\"{href}\">{} run(s)</a>", ds_runs.len());
+        let runs_link = format!("<a href=\"{href}\">{} run(s) →</a>", ds_runs.len());
         let last_run = ds_runs
             .first()
             .map(|r| {
                 format!(
-                    "<a href=\"/runs/{}\">{}</a> <span class=\"muted\">{}</span> · {runs_link}",
-                    esc(&r.id),
-                    esc(&r.id),
-                    esc(&r.status)
+                    "{} <span class=\"badge {}\">{}</span> <span class=\"muted\">· {}</span>",
+                    time_tag(r.started_unix_ms),
+                    esc(&r.status),
+                    esc(&r.status),
+                    runs_link
                 )
             })
-            .unwrap_or_else(|| format!("<span class=\"muted\">none</span> · {runs_link}"));
-        let dataset_cell = if d.valid {
-            format!(
-                "<a href=\"{href}\"><strong>{}</strong></a><div class=\"muted mono\">{}</div>{}",
-                esc(&d.dataset),
-                esc(&d.schema),
-                if d.date_mismatch {
-                    " <span class=\"badge failed\">date mismatch</span>"
-                } else {
-                    ""
-                }
-            )
-        } else {
-            format!(
-                "<span class=\"badge failed\">not a valid DBN file</span><div class=\"muted\">{}</div>",
-                esc(d.error.as_deref().unwrap_or(""))
-            )
-        };
+            .unwrap_or_else(|| format!("<span class=\"muted\">never run · {runs_link}</span>"));
+        let dataset_cell = format!(
+            "<a href=\"{href}\"><strong>{}</strong></a><div class=\"muted mono\">{}</div>{}",
+            esc(&d.dataset),
+            esc(&d.rel),
+            if d.date_mismatch {
+                " <span class=\"badge failed\">date mismatch</span>"
+            } else {
+                ""
+            }
+        );
         let date_cell = match (&d.file_date, &d.header_date) {
             (Some(f), Some(h)) if f != h => {
                 format!(
@@ -1118,62 +1231,46 @@ fn page_datasets(app: &Arc<App>) -> Response {
             (None, Some(h)) => esc(h),
             _ => "—".to_string(),
         };
-        let symbols_cell = if !d.valid || d.symbols.is_empty() {
+        let symbols_cell = if d.symbols.is_empty() {
             "—".to_string()
         } else {
-            let few: Vec<String> = d.symbols.iter().take(4).cloned().collect();
+            let few: Vec<String> = d.symbols.iter().take(3).cloned().collect();
             format!(
-                "{} <span class=\"muted\">({})</span>",
-                esc(&few.join(", ")),
-                d.symbols.len()
+                "<strong>{}</strong> <span class=\"muted\">{}</span>",
+                d.symbols.len(),
+                esc(&few.join(", "))
             )
         };
-        let span_cell = if d.valid {
-            format!(
-                "{} → {}",
-                fmt_utc_ns(d.start_ns),
-                d.end_ns.map(fmt_utc_ns).unwrap_or_else(|| "?".to_string())
-            )
-        } else {
-            "—".to_string()
-        };
+        let duration_cell = dataset_duration_ns(d)
+            .map(fmt_duration_words)
+            .unwrap_or_else(|| "—".to_string());
         let records_cell = match d.records {
             Some(n) => n.to_string(),
-            None if d.valid => "<span class=\"muted\">large file</span>".to_string(),
-            None => "—".to_string(),
-        };
-        let action = if d.valid {
-            format!(
-                "<a class=\"btn\" href=\"{href}\">Runs</a> \
-                 <a class=\"btn\" href=\"/new?file={}\">Run…</a>",
-                url_encode(&d.rel)
-            )
-        } else {
-            String::new()
+            None => "<span class=\"muted\">large file</span>".to_string(),
         };
         rows.push_str(&format!(
             "<tr><td data-label=\"Dataset\">{dataset_cell}</td><td data-label=\"Date\">{date_cell}</td>\
-             <td data-label=\"Symbols\">{symbols_cell}</td><td data-label=\"Records\" class=\"mono\">{records_cell}</td>\
-             <td data-label=\"ts_event span (UTC)\" class=\"mono\">{span_cell}</td>\
-             <td data-label=\"Size\" class=\"mono\">{}</td><td data-label=\"Path\" class=\"mono\">{}</td>\
-             <td data-label=\"Last run\">{last_run}</td><td data-label=\"\">{action}</td></tr>",
-            human_size(d.size),
-            esc(&d.rel)
+             <td data-label=\"Duration\" class=\"mono\">{duration_cell}</td>\
+             <td data-label=\"Records\" class=\"mono\">{records_cell}</td><td data-label=\"Symbols\">{symbols_cell}</td>\
+             <td data-label=\"Size\" class=\"mono\">{size}</td><td data-label=\"Runs\">{last_run}</td></tr>",
+            size = human_size(d.size),
         ));
     }
     if datasets.is_empty() {
         rows = format!(
-            "<tr><td colspan=\"9\" class=\"muted\">No .dbn.zst files under {}</td></tr>",
+            "<tr><td colspan=\"7\" class=\"muted\">No .dbn.zst files under {}</td></tr>",
             esc(&app.cfg.datasets_root.display().to_string())
         );
     }
     let body = format!(
-        "<h1>Datasets</h1><p class=\"muted\">DBN headers read from <span class=\"mono\">{}</span> (read-only). {} file(s).</p>\
-         <div class=\"wrap\"><table class=\"responsive\"><thead><tr><th>Dataset / schema</th><th>Date</th><th>Symbols</th>\
-         <th>Records</th><th>ts_event span (UTC)</th><th>Size</th><th>Path</th><th>Last run</th><th></th></tr></thead>\
+        "<h1>Datasets</h1><p class=\"muted\">Pick a dataset to see its details, past runs and start a replay. \
+         {} file(s) under <span class=\"mono\">{}</span>.</p>\
+         {sort_bar}\
+         <div class=\"wrap\"><table class=\"responsive\"><thead><tr><th>Dataset</th><th>Date</th><th>Duration</th>\
+         <th>Records</th><th>Symbols</th><th>Size</th><th>Runs</th></tr></thead>\
          <tbody>{rows}</tbody></table></div>",
+        datasets.len(),
         esc(&app.cfg.datasets_root.display().to_string()),
-        datasets.len()
     );
     Response::html(200, page("Datasets", "datasets", &body))
 }
@@ -1192,7 +1289,7 @@ fn card(label: &str, value: &str, sub: &str) -> String {
     )
 }
 
-fn page_dataset_detail(app: &Arc<App>, rel: &str) -> Response {
+fn page_dataset_detail(app: &Arc<App>, rel: &str, query: &BTreeMap<String, String>) -> Response {
     let datasets = list_datasets(app);
     let Some(d) = datasets.iter().find(|d| d.rel == rel) else {
         return not_found();
@@ -1207,7 +1304,7 @@ fn page_dataset_detail(app: &Arc<App>, rel: &str) -> Response {
                 .unwrap_or(false)
         })
         .collect();
-    let new_href = format!("/new?file={}", url_encode(&d.rel));
+    let open_form = query.get("run").is_some();
     let date_sub = match (&d.file_date, &d.header_date) {
         (Some(f), Some(h)) if f != h => format!("header {h}"),
         _ => String::new(),
@@ -1226,10 +1323,11 @@ fn page_dataset_detail(app: &Arc<App>, rel: &str) -> Response {
     } else {
         ""
     };
-    let span_sub = match (d.data_start_ns, d.data_end_ns) {
-        (Some(s), Some(e)) if (s, Some(e)) != (d.start_ns, d.end_ns) => {
-            format!("actual data {} → {}", fmt_utc_ns(s), fmt_utc_ns(e))
-        }
+    let duration_val = dataset_duration_ns(d)
+        .map(fmt_duration_words)
+        .unwrap_or_else(|| "—".to_string());
+    let duration_sub = match (d.data_start_ns, d.data_end_ns) {
+        (Some(s), Some(e)) => format!("data {} → {}", fmt_utc_ns(s), fmt_utc_ns(e)),
         _ => String::new(),
     };
     let symbols_val = if d.symbols.is_empty() {
@@ -1261,14 +1359,17 @@ fn page_dataset_detail(app: &Arc<App>, rel: &str) -> Response {
         )
     };
     let cards = format!(
-        "<div class=\"cards\">{}{}{}{}{}{}</div>",
+        "<div class=\"cards\">{}{}{}{}{}{}{}</div>",
         card(
             "Dataset",
             &format!("<strong>{}</strong>", esc(&d.dataset)),
             &d.schema
         ),
         card("Date", &esc(date_val), &date_sub),
+        card("Duration", &esc(&duration_val), &duration_sub),
         card("Records", &records_val, records_sub),
+        card("Size", &human_size(d.size), ""),
+        card("Symbols", &esc(&symbols_val), ""),
         card(
             "ts_event span (UTC)",
             &esc(&format!(
@@ -1276,13 +1377,12 @@ fn page_dataset_detail(app: &Arc<App>, rel: &str) -> Response {
                 fmt_utc_ns(d.start_ns),
                 d.end_ns.map(fmt_utc_ns).unwrap_or_else(|| "?".to_string())
             )),
-            &span_sub
+            "",
         ),
-        card("Size", &human_size(d.size), ""),
-        card("Symbols", &esc(&symbols_val), ""),
     );
+    let run_form = render_run_form(app, d, open_form);
     let runs_section = if runs.is_empty() {
-        "<p class=\"muted\">No runs of this dataset yet.</p>".to_string()
+        "<p class=\"muted\">No runs of this dataset yet — start one above.</p>".to_string()
     } else {
         format!(
             "<div class=\"wrap\"><table class=\"responsive\">{RUN_TABLE_HEAD}<tbody>{}</tbody></table></div>",
@@ -1290,22 +1390,18 @@ fn page_dataset_detail(app: &Arc<App>, rel: &str) -> Response {
         )
     };
     let body = format!(
-        "<p class=\"muted\"><a href=\"/datasets\">← Datasets</a></p>\
+        "<p class=\"muted\"><a href=\"/datasets\">← All datasets</a></p>\
          <h1>{dataset}</h1>\
          <p class=\"muted mono\">{path}</p>\
          {cards}{symbols_detail}\
-         <div class=\"dataset-actions detail-actions\">\
-         <a class=\"btn\" href=\"{new_href}\">Run…</a>\
-         <a class=\"btn\" href=\"/runs?file={file_enc}\">Filter on Runs tab</a>\
-         <a class=\"btn\" href=\"/runs\">All runs</a></div>\
+         {run_form}\
          <h2>Runs of this dataset ({n})</h2>\
          {runs_section}",
         dataset = esc(&d.dataset),
         path = esc(&d.rel),
         cards = cards,
         symbols_detail = symbols_detail,
-        new_href = new_href,
-        file_enc = url_encode(&format!("/datasets/{}", d.rel)),
+        run_form = run_form,
         n = runs.len(),
         runs_section = runs_section,
     );
@@ -1328,57 +1424,26 @@ fn human_size(n: u64) -> String {
 // New run form + start
 // ---------------------------------------------------------------------------
 
-fn page_new(app: &Arc<App>, query: &BTreeMap<String, String>) -> Response {
-    let selected = query.get("file").cloned().unwrap_or_default();
-    let datasets = list_datasets(app);
-    let valid: Vec<&DatasetInfo> = datasets.iter().filter(|d| d.valid).collect();
-    let mut options = String::new();
-    for d in &valid {
-        let sel = if d.rel == selected { " selected" } else { "" };
-        let (start_attr, end_attr) = match (d.data_start_ns, d.data_end_ns) {
-            (Some(s), Some(e)) => ((s / 1_000_000).to_string(), (e / 1_000_000).to_string()),
-            _ => (String::new(), String::new()),
-        };
-        options.push_str(&format!(
-            "<option value=\"{}\"{} data-start-ms=\"{}\" data-end-ms=\"{}\">{} — {} ({} records, {})</option>",
-            esc(&d.rel),
-            sel,
-            start_attr,
-            end_attr,
-            esc(&d.rel),
-            esc(&d.dataset),
-            d.records
-                .map(|n| n.to_string())
-                .unwrap_or_else(|| "?".to_string()),
-            human_size(d.size)
-        ));
+/// The "start a replay" form for one dataset, embedded in that dataset's page.
+/// `open` expands it immediately (used by the old ?run=1 / /new links).
+fn render_run_form(app: &Arc<App>, d: &DatasetInfo, open: bool) -> String {
+    if d.data_start_ns.is_none() {
+        let p = app.cfg.datasets_root.join(&d.rel);
+        let (size, mtime) = dataset_file_meta(&p);
+        spawn_range_scan(app, &p, &d.rel, size, mtime);
     }
-    let selected_info = valid
-        .iter()
-        .find(|d| d.rel == selected)
-        .or_else(|| valid.first());
-    if let Some(d) = selected_info {
-        if d.data_start_ns.is_none() {
-            let p = app.cfg.datasets_root.join(&d.rel);
-            let (size, mtime) = dataset_file_meta(&p);
-            spawn_range_scan(app, &p, &d.rel, size, mtime);
-        }
-    }
-    let span_hint = match selected_info {
-        Some(d) => match (d.data_start_ns, d.data_end_ns) {
-            (Some(s), Some(e)) => format!(
-                "Data span (UTC): {} → {}",
-                fmt_utc_ns(s),
-                fmt_utc_ns(e)
-            ),
-            _ => format!(
-                "Determining the actual data span in the background — reload in a few seconds to set time bounds. \
-                 (DBN header span: {} → {})",
-                fmt_utc_ns(d.start_ns),
-                d.end_ns.map(fmt_utc_ns).unwrap_or_else(|| "?".to_string())
-            ),
-        },
-        None => "Data span: —".to_string(),
+    let (start_attr, end_attr) = match (d.data_start_ns, d.data_end_ns) {
+        (Some(s), Some(e)) => ((s / 1_000_000).to_string(), (e / 1_000_000).to_string()),
+        _ => (String::new(), String::new()),
+    };
+    let span_hint = match (d.data_start_ns, d.data_end_ns) {
+        (Some(s), Some(e)) => format!("Data span (UTC): {} → {}", fmt_utc_ns(s), fmt_utc_ns(e)),
+        _ => format!(
+            "Determining the actual data span in the background — reload in a few seconds to set time bounds. \
+             (DBN header span: {} → {})",
+            fmt_utc_ns(d.start_ns),
+            d.end_ns.map(fmt_utc_ns).unwrap_or_else(|| "?".to_string())
+        ),
     };
     let live = app.live.lock().ok().and_then(|g| g.clone());
     let notice = match live {
@@ -1388,11 +1453,12 @@ fn page_new(app: &Arc<App>, query: &BTreeMap<String, String>) -> Response {
         ),
         None => String::new(),
     };
-    let body = format!(
-        "<h1>New replay run</h1>{notice}\
+    format!(
+        "{notice}<details class=\"run-launch\" id=\"run-form\"{open}>\
+         <summary>▶ Start a replay run of this dataset</summary>\
+         <div class=\"run-launch-body\">\
          <form method=\"post\" action=\"/runs\">\
-         <label for=\"file\">Dataset file</label>\
-         <select id=\"file\" name=\"file\" required>{options}</select>\
+         <input type=\"hidden\" id=\"file\" name=\"file\" value=\"{rel}\" data-start-ms=\"{start_attr}\" data-end-ms=\"{end_attr}\">\
          <label for=\"speed\">Speed</label>\
          <select id=\"speed\" name=\"speed\">\
          <option value=\"1\">1× (realtime)</option>\
@@ -1430,17 +1496,18 @@ fn page_new(app: &Arc<App>, query: &BTreeMap<String, String>) -> Response {
          <input type=\"hidden\" id=\"end_time\" name=\"end_time\">\
          <p class=\"muted\" id=\"range-hint\">{span_hint}</p>\
          <p class=\"muted\">Drag the sliders or type an exact local time to narrow the window; \
-         \"Full file\" resets to the file's whole data span. The window filters on ts_recv \
-         (the archive's sort order), end inclusive. Your browser converts the local times \
-         to UTC on submit (JavaScript required).</p>\
-         <p class=\"muted\">Fixed flags: producer on cpu 5, consumer on cpu 9, aeron:ipc stream 1001, \
-         --ipc host, --shm-size 2g, --cap-add SYS_NICE, --ulimit rtprio=80, --timer-slack-ns 1000.</p>\
+         \"Full file\" resets to the whole data span. The window filters on ts_recv, end inclusive. \
+         Your browser converts local times to UTC on submit (JavaScript required).</p>\
          <button type=\"submit\">Start replay</button>\
-         </form>{new_run_js}",
+         </form>{new_run_js}</div></details>",
+        open = if open { " open" } else { "" },
+        rel = esc(&d.rel),
+        start_attr = start_attr,
+        end_attr = end_attr,
+        notice = notice,
         span_hint = esc(&span_hint),
         new_run_js = NEW_RUN_JS,
-    );
-    Response::html(200, page("New run", "new", &body))
+    )
 }
 
 const NEW_RUN_JS: &str = r#"<script>
@@ -1561,10 +1628,16 @@ const NEW_RUN_JS: &str = r#"<script>
   }
   function showRange() {
     if (!file || !hint) return;
-    var opt = file.options[file.selectedIndex];
-    if (!opt) return;
-    var rawS = opt.getAttribute('data-start-ms');
-    var rawE = opt.getAttribute('data-end-ms');
+    var rawS = '', rawE = '';
+    if (file.options && file.options.length) {
+      var opt = file.options[file.selectedIndex];
+      if (!opt) return;
+      rawS = opt.getAttribute('data-start-ms') || '';
+      rawE = opt.getAttribute('data-end-ms') || '';
+    } else {
+      rawS = file.getAttribute('data-start-ms') || '';
+      rawE = file.getAttribute('data-end-ms') || '';
+    }
     var sMs = Number(rawS), eMs = Number(rawE);
     var known = rawS !== '' && rawE !== '' && sMs > 0 && eMs >= sMs;
     if (!known) {
@@ -1626,7 +1699,7 @@ const NEW_RUN_JS: &str = r#"<script>
     cur.e = range.e0;
     render();
   });
-  var form = document.querySelector('form');
+  var form = (file && file.form) || document.querySelector('form');
   if (form) {
     form.addEventListener('submit', function () {
       if (!range) { hiddenS.value = ''; hiddenE.value = ''; return; }
@@ -2015,6 +2088,9 @@ struct RunRow {
     records: Option<u64>,
     params_file: Option<String>,
     speed: String,
+    ts_field: Option<String>,
+    start_time: Option<String>,
+    end_time: Option<String>,
     drift_ns: Option<i64>,
     drift_fail: Option<bool>,
     max_drift_ns: Option<i64>,
@@ -2144,6 +2220,18 @@ fn read_run_row(run_dir: &Path, id: &str) -> Option<RunRow> {
             .and_then(Value::as_str)
             .unwrap_or("?")
             .to_string(),
+        ts_field: params
+            .get("ts_field")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+        start_time: params
+            .get("start_time")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+        end_time: params
+            .get("end_time")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
         drift_ns,
         drift_fail,
         max_drift_ns,
@@ -2398,6 +2486,65 @@ fn dataset_href(rel: &str) -> String {
     format!("/datasets/{}", url_encode(rel))
 }
 
+/// A small one-click "re-run these exact parameters" form.
+/// Posts the same dataset, speed, timestamp field and time window to /runs.
+fn rerun_form_fields(
+    file: &str,
+    speed: &str,
+    ts: Option<&str>,
+    start: Option<&str>,
+    end: Option<&str>,
+    label: &str,
+) -> String {
+    let rel = rel_from_params_file(file);
+    if rel.is_empty() || rel.contains("..") {
+        return String::new();
+    }
+    let speed = sanitize_speed(speed)
+        .map(|(s, _)| s)
+        .unwrap_or_else(|_| "1".to_string());
+    let ts = match ts {
+        Some("ts_event") => "ts_event",
+        _ => "ts_recv",
+    };
+    let mut fields = format!(
+        "<input type=\"hidden\" name=\"file\" value=\"{}\">\
+         <input type=\"hidden\" name=\"speed\" value=\"{}\">\
+         <input type=\"hidden\" name=\"timestamp\" value=\"{ts}\">",
+        esc(rel),
+        esc(&speed)
+    );
+    if let Some(t) = start.map(str::trim).filter(|t| !t.is_empty()) {
+        fields.push_str(&format!(
+            "<input type=\"hidden\" name=\"start_time\" value=\"{}\">",
+            esc(t)
+        ));
+    }
+    if let Some(t) = end.map(str::trim).filter(|t| !t.is_empty()) {
+        fields.push_str(&format!(
+            "<input type=\"hidden\" name=\"end_time\" value=\"{}\">",
+            esc(t)
+        ));
+    }
+    format!(
+        "<form method=\"post\" action=\"/runs\" class=\"inline-form\" title=\"Start a new run with the same dataset, speed, timestamp and time window\">{fields}<button type=\"submit\" class=\"btn-sm\">{label}</button></form>"
+    )
+}
+
+fn rerun_form(r: &RunRow, label: &str) -> String {
+    let Some(file) = r.params_file.as_deref() else {
+        return String::new();
+    };
+    rerun_form_fields(
+        file,
+        &r.speed,
+        r.ts_field.as_deref(),
+        r.start_time.as_deref(),
+        r.end_time.as_deref(),
+        label,
+    )
+}
+
 fn render_run_rows(runs: &[&RunRow]) -> String {
     let mut rows = String::new();
     for r in runs {
@@ -2498,6 +2645,7 @@ fn render_run_rows(runs: &[&RunRow]) -> String {
             .or(r.reason.as_deref())
             .map(|s| format!(" <span class=\"muted\">{}</span>", esc(s)))
             .unwrap_or_default();
+        let rerun = rerun_form(r, "Re-run");
         rows.push_str(&format!(
             "<tr><td data-label=\"When\" class=\"mono\">{when}</td>\
              <td data-label=\"Run\" class=\"mono\"><a href=\"/runs/{id}\">{id}</a></td>\
@@ -2506,7 +2654,8 @@ fn render_run_rows(runs: &[&RunRow]) -> String {
              <td data-label=\"Status\"><span class=\"badge {status}\">{status}</span>{status_extra}</td>\
              <td data-label=\"Drift\" class=\"mono\">{drift}</td><td data-label=\"Lag p99\" class=\"mono\">{lag}</td>\
              <td data-label=\"Transport p50\" class=\"mono\">{transport}</td>\
-             <td data-label=\"Duration\" class=\"mono\">{duration}</td></tr>",
+             <td data-label=\"Duration\" class=\"mono\">{duration}</td>\
+             <td data-label=\"\">{rerun}</td></tr>",
             when = when,
             id = esc(&r.id),
             speed = esc(&speed),
@@ -2526,7 +2675,7 @@ fn render_run_rows(runs: &[&RunRow]) -> String {
 
 const RUN_TABLE_HEAD: &str = "<thead><tr>\
 <th>When (local)</th><th>Run</th><th>Speed</th><th>Records</th>\
-<th>Status</th><th>Drift</th><th title=\"Lag = offer time − scheduled target time. P99 = 99% of records were offered within this delay of target; the slowest 1% were later.\">Lag p99</th><th>Transport p50</th><th>Duration</th>\
+<th>Status</th><th>Drift</th><th title=\"Lag = offer time − scheduled target time. P99 = 99% of records were offered within this delay of target; the slowest 1% were later.\">Lag p99</th><th>Transport p50</th><th>Duration</th><th></th>\
 </tr></thead>";
 
 fn render_run_group(file: &str, runs: &[&RunRow], info: Option<&DatasetInfo>) -> String {
@@ -2588,16 +2737,14 @@ fn render_run_group(file: &str, runs: &[&RunRow], info: Option<&DatasetInfo>) ->
              <h2><a href=\"{href}\">{title}</a></h2>\
              <div class=\"dataset-path muted mono\">{file}</div>{facts_html}\
              </div><div class=\"dataset-actions\">\
-             <a class=\"btn\" href=\"{href}\">Dataset</a>\
              <span class=\"group-count\">{} run(s)</span>\
-             <a href=\"/runs?file={enc}\" title=\"only runs of this file\">⧉</a>\
+             <a class=\"btn\" href=\"{href}\">Open dataset</a>\
              </div></div>",
             runs.len(),
             href = href,
             title = esc(&title),
             file = esc(file),
             facts_html = facts_html,
-            enc = url_encode(file),
         )
     };
     format!(
@@ -3159,15 +3306,46 @@ fn page_run_detail(app: &Arc<App>, run_id: &str) -> Response {
         .collect::<Vec<_>>()
         .join(" · ");
 
+    let params_file = kv(&params, "/file");
+    let params_rel = rel_from_params_file(&params_file);
+    let dataset_link = if params_rel.is_empty() {
+        "<a href=\"/datasets\">← All datasets</a>".to_string()
+    } else {
+        format!(
+            "<a href=\"{}\">← Dataset</a> · <a href=\"/datasets\">{}</a>",
+            dataset_href(params_rel),
+            esc(params_rel)
+        )
+    };
+    let rerun = rerun_form_fields(
+        &params_file,
+        &kv(&params, "/speed"),
+        params.get("ts_field").and_then(Value::as_str),
+        params.get("start_time").and_then(Value::as_str),
+        params.get("end_time").and_then(Value::as_str),
+        "Re-run with these parameters",
+    );
+    let rerun_note = if rerun.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "<div class=\"rerun-box\">{rerun}<span class=\"muted\">Same dataset, speed{} and time window.</span></div>",
+            params
+                .get("start_time")
+                .and_then(Value::as_str)
+                .filter(|t| !t.trim().is_empty())
+                .map(|_| ", timestamp")
+                .unwrap_or("")
+        )
+    };
     let body = format!(
-        "<h1 class=\"mono\">{} <span class=\"badge {status}\">{status}</span></h1>{progress}{analysis_notice}\
-         <div class=\"cards\">{cards}</div>\
+        "<p class=\"muted\">{dataset_link}</p>\
+         <h1 class=\"mono\">{} <span class=\"badge {status}\">{status}</span></h1>{progress}{analysis_notice}\
+         <div class=\"cards\">{cards}</div>{rerun_note}\
          <p>{artifacts}</p>\
-         <h2>Run parameters</h2><dl>{top_rows}{params_rows}</dl>\
-         <p class=\"muted\"><a href=\"/runs?file={}\">other runs of this file</a> · <a href=\"/new?file={}\">new run…</a></p>",
+         <h2>Run parameters</h2><dl>{top_rows}{params_rows}</dl>",
         esc(run_id),
-        esc(&url_encode(&kv(&params, "/file"))),
-        esc(&url_encode(&kv(&params, "/file"))),
+        rerun_note = rerun_note,
     );
     Response::html(200, page(&format!("Run {run_id}"), "runs", &body))
 }
@@ -3528,6 +3706,179 @@ mod tests {
         assert_eq!(fmt_duration_words(150_000_000_000), "2m 30s");
         assert_eq!(fmt_duration_words(2_500_000_000), "2.5s");
         assert_eq!(fmt_duration_words(400_000_000), "400ms");
+    }
+
+    fn write_test_dataset(
+        path: &Path,
+        dataset: &str,
+        symbols: &[&str],
+        start_ns: u64,
+        recs: &[u64],
+    ) {
+        use dbn::encode::{DynEncoder, EncodeRecord, OutputEncoding};
+        use dbn::{Compression, Metadata, SType};
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let end = start_ns + *recs.last().unwrap_or(&0);
+        let metadata = Metadata::builder()
+            .dataset(dataset)
+            .schema(Some(dbn::Schema::Mbo))
+            .start(start_ns)
+            .end(std::num::NonZeroU64::new(end.max(start_ns + 1)))
+            .stype_in(Some(SType::RawSymbol))
+            .stype_out(SType::InstrumentId)
+            .symbols(symbols.iter().map(|s| s.to_string()).collect())
+            .build();
+        let file = File::create(path).unwrap();
+        let mut enc = DynEncoder::builder(file, OutputEncoding::Dbn, Compression::Zstd, &metadata)
+            .build()
+            .unwrap();
+        for ts in recs {
+            let msg = MboMsg {
+                ts_recv: start_ns + *ts,
+                ..MboMsg::default()
+            };
+            enc.encode_record(&msg).unwrap();
+        }
+        enc.finish().unwrap();
+    }
+
+    fn test_app(root: &Path) -> Arc<App> {
+        let datasets_root = root.join("datasets");
+        let runs_dir = root.join("runs");
+        std::fs::create_dir_all(&datasets_root).unwrap();
+        std::fs::create_dir_all(&runs_dir).unwrap();
+        Arc::new(App {
+            cfg: Config {
+                bind: "127.0.0.1:0".to_string(),
+                datasets_root: datasets_root.clone(),
+                runs_dir: runs_dir.clone(),
+                host_datasets: datasets_root,
+                host_runs: runs_dir,
+                image: "replay-feed:test".to_string(),
+                docker_socket: root.join("docker.sock"),
+            },
+            live: Mutex::new(None),
+            datasets_cache: Mutex::new(HashMap::new()),
+            analysis_slot: Mutex::new(None),
+            analysis_failed: Mutex::new(HashMap::new()),
+            range_cache: Mutex::new(HashMap::new()),
+            range_scanning: Mutex::new(HashSet::new()),
+            run_row_cache: Mutex::new(HashMap::new()),
+        })
+    }
+
+    fn body_of(r: Response) -> String {
+        String::from_utf8(r.body).unwrap()
+    }
+
+    #[test]
+    fn datasets_page_sorts_and_links_to_detail() {
+        let root = std::env::temp_dir().join(format!("rc-test-sort-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let app = test_app(&root);
+        let base = 1_700_000_000_000_000_000u64;
+        write_test_dataset(
+            &app.cfg.datasets_root.join("ds/AAA-20230914.dbn.zst"),
+            "AAA.ITCH",
+            &["A1", "A2", "A3"],
+            base,
+            &[0, 60_000_000_000],
+        );
+        write_test_dataset(
+            &app.cfg.datasets_root.join("ds/BBB-20230914.dbn.zst"),
+            "BBB.ITCH",
+            &["B1"],
+            base,
+            &[0],
+        );
+        let q = |sort: &str, dir: &str| {
+            let mut m = BTreeMap::new();
+            m.insert("sort".to_string(), sort.to_string());
+            m.insert("dir".to_string(), dir.to_string());
+            m
+        };
+        let html = body_of(page_datasets(&app, &q("symbols", "desc")));
+        let aaa = html.find("AAA.ITCH").unwrap();
+        let bbb = html.find("BBB.ITCH").unwrap();
+        assert!(aaa < bbb, "symbols desc should put AAA (3 symbols) first");
+        let html = body_of(page_datasets(&app, &q("symbols", "asc")));
+        assert!(html.find("BBB.ITCH").unwrap() < html.find("AAA.ITCH").unwrap());
+        let html = body_of(page_datasets(&app, &q("duration", "desc")));
+        assert!(html.find("AAA.ITCH").unwrap() < html.find("BBB.ITCH").unwrap());
+        assert!(html.contains("sort=size"));
+        assert!(html.contains("href=\"/datasets/ds%2FAAA-20230914.dbn.zst\""));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dataset_detail_has_run_form_and_rerun() {
+        let root = std::env::temp_dir().join(format!("rc-test-detail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let app = test_app(&root);
+        let base = 1_700_000_000_000_000_000u64;
+        write_test_dataset(
+            &app.cfg.datasets_root.join("ds/AAA-20230914.dbn.zst"),
+            "AAA.ITCH",
+            &["A1"],
+            base,
+            &[0, 10_000_000_000],
+        );
+        let run_dir = app.cfg.runs_dir.join("20261230T000000Z-aaa-10x");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        std::fs::write(
+            run_dir.join("run.json"),
+            serde_json::to_vec(&json!({
+                "status": "complete",
+                "params": {
+                    "file": "/datasets/ds/AAA-20230914.dbn.zst",
+                    "speed": "10",
+                    "ts_field": "ts_event",
+                    "start_time": "2023-09-14T13:30:00Z",
+                    "end_time": "2023-09-14T14:00:00Z",
+                    "started_unix_ms": 1_700_000_000_000u64
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut query = BTreeMap::new();
+        query.insert("run".to_string(), "1".to_string());
+        let html = body_of(page_dataset_detail(&app, "ds/AAA-20230914.dbn.zst", &query));
+        assert!(html.contains("id=\"run-form\" open"));
+        assert!(html.contains("name=\"file\" value=\"ds/AAA-20230914.dbn.zst\""));
+        assert!(html.contains("<button type=\"submit\" class=\"btn-sm\">Re-run</button>"));
+        assert!(html.contains("name=\"speed\" value=\"10\""));
+        assert!(html.contains("name=\"timestamp\" value=\"ts_event\""));
+        assert!(html.contains("name=\"start_time\" value=\"2023-09-14T13:30:00Z\""));
+        assert!(html.contains("name=\"end_time\" value=\"2023-09-14T14:00:00Z\""));
+        let run_html = body_of(page_run_detail(&app, "20261230T000000Z-aaa-10x"));
+        assert!(run_html.contains("Re-run with these parameters"));
+        assert!(run_html.contains("href=\"/datasets/ds%2FAAA-20230914.dbn.zst\""));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn new_route_redirects_to_dataset() {
+        let app =
+            test_app(&std::env::temp_dir().join(format!("rc-test-new-{}", std::process::id())));
+        let mut req = Request {
+            method: "GET".to_string(),
+            path: "/new".to_string(),
+            query: BTreeMap::new(),
+            form: BTreeMap::new(),
+        };
+        req.query
+            .insert("file".to_string(), "/datasets/ds/AAA.dbn.zst".to_string());
+        let resp = route(&app, &req);
+        assert_eq!(resp.status, 303);
+        assert_eq!(resp.extra[0].1, "/datasets/ds%2FAAA.dbn.zst?run=1#run-form");
+        req.query.clear();
+        req.query
+            .insert("file".to_string(), "ds/AAA.dbn.zst".to_string());
+        assert_eq!(
+            route(&app, &req).extra[0].1,
+            "/datasets/ds%2FAAA.dbn.zst?run=1#run-form"
+        );
     }
 
     #[test]
