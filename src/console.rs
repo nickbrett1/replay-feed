@@ -777,7 +777,9 @@ footer{text-align:center;color:#587a96;font-size:.78rem;padding:24px}
   .wrap.scroll{overflow-x:auto;margin:0 -12px;padding:0 12px}
   table.data-table{font-size:.8rem}
   table.data-table th,table.data-table td{padding:7px 8px}
-  table.data-table td:first-child{min-width:170px}
+  table.data-table .col-date{display:none}
+  table.data-table td:first-child{min-width:120px;max-width:150px}
+  table.data-table td:first-child .mono{font-size:.7rem;overflow-wrap:anywhere;word-break:break-word}
   table.responsive{border:none;background:transparent}
   table.responsive thead{display:none}
   table.responsive,table.responsive tbody,table.responsive tr,table.responsive td{display:block;width:100%}
@@ -1252,7 +1254,7 @@ fn page_datasets(app: &Arc<App>, query: &BTreeMap<String, String>) -> Response {
             .map(fmt_duration_words)
             .unwrap_or_else(|| "—".to_string());
         rows.push_str(&format!(
-            "<tr><td>{dataset_cell}</td><td>{date_cell}</td>\
+            "<tr><td>{dataset_cell}</td><td class=\"col-date\">{date_cell}</td>\
              <td class=\"mono\">{duration_cell}</td>\
              <td>{symbols_cell}</td><td class=\"mono\">{size}</td><td>{last_run}</td></tr>",
             size = human_size(d.size),
@@ -1268,7 +1270,7 @@ fn page_datasets(app: &Arc<App>, query: &BTreeMap<String, String>) -> Response {
         "<h1>Datasets</h1><p class=\"muted\">Pick a dataset to see its details, past runs and start a replay. \
          {} file(s) under <span class=\"mono\">{}</span>.</p>\
          {sort_bar}\
-         <div class=\"wrap scroll\"><table class=\"data-table\"><thead><tr><th>Dataset</th><th>Date</th><th>Duration</th>\
+         <div class=\"wrap scroll\"><table class=\"data-table\"><thead><tr><th>Dataset</th><th class=\"col-date\">Date</th><th>Duration</th>\
          <th>Symbols</th><th>Size</th><th>Runs</th></tr></thead>\
          <tbody>{rows}</tbody></table></div>",
         datasets.len(),
