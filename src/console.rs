@@ -700,6 +700,9 @@ table.data-table td{padding:8px 10px}
 table.data-table td:first-child{min-width:210px}
 .runs-icon{display:inline-flex;align-items:center;gap:4px;padding:2px 9px;border-radius:999px;background:#12395f;color:#bfe4ff;text-decoration:none;font-weight:700;font-size:.82rem;white-space:nowrap}
 .runs-icon:hover{background:#1b5d94;color:#fff}
+tr.row-link{cursor:pointer}
+tr.row-link td:first-child a{color:inherit;text-decoration:none}
+tr.row-link:hover td:first-child a{color:#fff;text-decoration:underline}
 .dataset-facts-dl{background:#0d2238;border:1px solid #1c3f63;border-radius:12px;padding:12px 16px;margin:0 0 12px}
 .cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px;margin:14px 0}
 .card{background:#0d2238;border:1px solid #1c3f63;border-radius:12px;padding:14px;min-width:0}
@@ -780,6 +783,7 @@ footer{text-align:center;color:#587a96;font-size:.78rem;padding:24px}
   table.data-table{font-size:.8rem}
   table.data-table th,table.data-table td{padding:7px 8px}
   table.data-table .col-date{display:none}
+  table.data-table .col-speed,table.data-table .col-drift,table.data-table .col-dur{display:none}
   .sort-bar .sort-date{display:none}
   table.data-table .sym-preview{display:none}
   table.data-table th,table.data-table td{padding:7px 6px}
@@ -2101,8 +2105,6 @@ struct RunRow {
     data_span_ns: Option<u64>,
     elapsed_ns: Option<u64>,
     unpaced: bool,
-    error: Option<String>,
-    reason: Option<String>,
 }
 
 fn metric_records(run_dir: &Path) -> (Option<Value>, Option<Value>) {
@@ -2233,14 +2235,6 @@ fn read_run_row(run_dir: &Path, id: &str) -> Option<RunRow> {
         data_span_ns,
         elapsed_ns,
         unpaced,
-        error: doc
-            .get("error")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned),
-        reason: doc
-            .get("reason")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned),
     })
 }
 
@@ -2624,20 +2618,17 @@ fn render_run_rows(runs: &[&RunRow]) -> String {
             }
             _ => "—".to_string(),
         };
-        let status_extra = r
-            .error
-            .as_deref()
-            .or(r.reason.as_deref())
-            .map(|s| format!(" <span class=\"muted\">{}</span>", esc(s)))
-            .unwrap_or_default();
         let rerun = rerun_form(r, "Re-run");
+        // The whole row opens the run; the id itself is not shown (the
+        // timestamp is enough to tell runs apart, and the detail page has the
+        // full id, failure reason and all artifacts).
         rows.push_str(&format!(
-            "<tr><td class=\"mono\">{when}</td>\
-             <td class=\"mono\"><a href=\"/runs/{id}\">{id}</a></td>\
-             <td>{speed}</td>\
-             <td><span class=\"badge {status}\">{status}</span>{status_extra}</td>\
-             <td class=\"mono\">{drift}</td><td class=\"mono\">{lag}</td>\
-             <td class=\"mono\">{duration}</td>\
+            "<tr class=\"row-link\" data-href=\"/runs/{id}\" onclick=\"if(event.target.closest('button,a,form'))return;location.href=this.dataset.href\">\
+             <td class=\"mono\"><a href=\"/runs/{id}\">{when}</a></td>\
+             <td class=\"col-speed\">{speed}</td>\
+             <td><span class=\"badge {status}\">{status}</span></td>\
+             <td class=\"mono col-drift\">{drift}</td><td class=\"mono\">{lag}</td>\
+             <td class=\"mono col-dur\">{duration}</td>\
              <td>{rerun}</td></tr>",
             when = when,
             id = esc(&r.id),
@@ -2652,8 +2643,8 @@ fn render_run_rows(runs: &[&RunRow]) -> String {
 }
 
 const RUN_TABLE_HEAD: &str = "<thead><tr>\
-<th>When (local)</th><th>Run</th><th>Speed</th>\
-<th>Status</th><th>Drift</th><th title=\"Lag = offer time − scheduled target time. P99 = 99% of records were offered within this delay of target; the slowest 1% were later.\">Lag p99</th><th>Duration</th><th></th>\
+<th>When (local)</th><th class=\"col-speed\">Speed</th>\
+<th>Status</th><th class=\"col-drift\">Drift</th><th title=\"Lag = offer time − scheduled target time. P99 = 99% of records were offered within this delay of target; the slowest 1% were later.\">Lag p99</th><th class=\"col-dur\">Duration</th><th></th>\
 </tr></thead>";
 
 fn render_run_group(file: &str, runs: &[&RunRow], info: Option<&DatasetInfo>) -> String {
