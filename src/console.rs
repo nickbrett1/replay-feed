@@ -698,6 +698,8 @@ tr:hover td{background:#0f2943}
 table.data-table{font-size:.9rem}
 table.data-table td{padding:8px 10px}
 table.data-table td:first-child{min-width:210px}
+.runs-icon{display:inline-flex;align-items:center;gap:4px;padding:2px 9px;border-radius:999px;background:#12395f;color:#bfe4ff;text-decoration:none;font-weight:700;font-size:.82rem;white-space:nowrap}
+.runs-icon:hover{background:#1b5d94;color:#fff}
 .dataset-facts-dl{background:#0d2238;border:1px solid #1c3f63;border-radius:12px;padding:12px 16px;margin:0 0 12px}
 .cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px;margin:14px 0}
 .card{background:#0d2238;border:1px solid #1c3f63;border-radius:12px;padding:14px;min-width:0}
@@ -778,7 +780,9 @@ footer{text-align:center;color:#587a96;font-size:.78rem;padding:24px}
   table.data-table{font-size:.8rem}
   table.data-table th,table.data-table td{padding:7px 8px}
   table.data-table .col-date{display:none}
-  table.data-table td:first-child{min-width:120px;max-width:150px}
+  table.data-table .sym-preview{display:none}
+  table.data-table th,table.data-table td{padding:7px 6px}
+  table.data-table td:first-child{min-width:96px;max-width:130px}
   table.data-table td:first-child .mono{font-size:.7rem;overflow-wrap:anywhere;word-break:break-word}
   table.responsive{border:none;background:transparent}
   table.responsive thead{display:none}
@@ -1205,19 +1209,16 @@ fn page_datasets(app: &Arc<App>, query: &BTreeMap<String, String>) -> Response {
                     .unwrap_or(false)
             })
             .collect();
-        let runs_link = format!("<a href=\"{href}\">{} run(s) →</a>", ds_runs.len());
-        let last_run = ds_runs
-            .first()
-            .map(|r| {
-                format!(
-                    "{} <span class=\"badge {}\">{}</span> <span class=\"muted\">· {}</span>",
-                    time_tag(r.started_unix_ms),
-                    esc(&r.status),
-                    esc(&r.status),
-                    runs_link
-                )
-            })
-            .unwrap_or_else(|| format!("<span class=\"muted\">never run · {runs_link}</span>"));
+        let runs_cell = if ds_runs.is_empty() {
+            "<span class=\"muted\" title=\"never run\">—</span>".to_string()
+        } else {
+            let last = ds_runs.first().map(|r| r.status.as_str()).unwrap_or("");
+            format!(
+                "<a class=\"runs-icon\" href=\"{href}#runs\" title=\"Open {n} run(s) of this dataset (last: {last})\" aria-label=\"Open {n} run(s)\">▶ <span class=\"runs-n\">{n}</span></a>",
+                n = ds_runs.len(),
+                last = esc(last),
+            )
+        };
         let dataset_cell = format!(
             "<a href=\"{href}\"><strong>{}</strong></a><div class=\"muted mono\">{}</div>{}",
             esc(&d.dataset),
@@ -1245,7 +1246,7 @@ fn page_datasets(app: &Arc<App>, query: &BTreeMap<String, String>) -> Response {
         } else {
             let few: Vec<String> = d.symbols.iter().take(3).cloned().collect();
             format!(
-                "<strong>{}</strong> <span class=\"muted\">{}</span>",
+                "<strong>{}</strong> <span class=\"muted sym-preview\">{}</span>",
                 d.symbols.len(),
                 esc(&few.join(", "))
             )
@@ -1256,7 +1257,7 @@ fn page_datasets(app: &Arc<App>, query: &BTreeMap<String, String>) -> Response {
         rows.push_str(&format!(
             "<tr><td>{dataset_cell}</td><td class=\"col-date\">{date_cell}</td>\
              <td class=\"mono\">{duration_cell}</td>\
-             <td>{symbols_cell}</td><td class=\"mono\">{size}</td><td>{last_run}</td></tr>",
+             <td>{symbols_cell}</td><td class=\"mono\">{size}</td><td>{runs_cell}</td></tr>",
             size = human_size(d.size),
         ));
     }
@@ -1395,7 +1396,7 @@ fn page_dataset_detail(app: &Arc<App>, rel: &str, query: &BTreeMap<String, Strin
          <p class=\"muted mono\">{path}</p>\
          {facts}{symbols_detail}\
          {run_form}\
-         <h2>Runs of this dataset ({n})</h2>\
+         <h2 id=\"runs\">Runs of this dataset ({n})</h2>\
          {runs_section}",
         dataset = esc(&d.dataset),
         path = esc(&d.rel),
