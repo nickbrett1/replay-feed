@@ -1162,12 +1162,13 @@ fn page_datasets(app: &Arc<App>, query: &BTreeMap<String, String>) -> Response {
             ord
         }
     });
+    // Same left-to-right order as the table columns.
     let sort_fields: [(&str, &str); 5] = [
         ("name", "Name"),
         ("date", "Date"),
-        ("size", "Size"),
         ("duration", "Duration"),
         ("symbols", "Symbols"),
+        ("size", "Size"),
     ];
     let mut sort_bar =
         String::from("<div class=\"sort-bar\"><span class=\"sort-label\">Sort by</span>");
